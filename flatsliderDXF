@@ -1,0 +1,1888 @@
+"""
+generate_bearings.py  v4
+========================
+Generates DXF assembly drawings for flat slider (POT) bearings, matching the
+reference drawing V-25053 / Type-E geometry exactly.
+
+Usage:
+    python generate_bearings.py  bearing_input.xlsx  [output_folder]
+
+Coordinate system and scale: model-space mm, 1:1 (scale 1:15 = paper printout only).
+The sheet bottom-left corner is at the origin (0, 0).
+
+Layout geometry:
+  Sheet outer  : (0, 0) -> (6300, 4455)         W=6300  H=4455
+  Sheet inner  : (150, 150.1) -> (6157.5, 4305.1)
+  Title block  : y 150.1–527.5  (bottom strip, height 377.4)
+  Right panel  : x 4563–6085.9  (design conditions + material table + notes)
+  Plan view    : centred (2492, 3037), outer 1310×1310, inner 1290×1290 & 800×800
+  Section A-A  : centred (2492, 1392), x-span 1310, y-span 807
+"""
+
+import sys, os, math, datetime
+import openpyxl
+import ezdxf
+from ezdxf.enums import TextEntityAlignment
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SHEET / LAYOUT CONSTANTS  (from reference DXF)
+# ─────────────────────────────────────────────────────────────────────────────
+
+SH_X0, SH_Y0 =    0.0,    0.0   # bottom-left corner at origin
+SH_X1, SH_Y1 = 6300.0, 4455.0
+IB_X0, IB_Y0 =  150.0,  150.1
+IB_X1, IB_Y1 = 6157.5, 4305.1
+
+TB_ROWS = [527.5, 433.1, 338.8, 244.5, 150.1]
+TB_COLS = [150.0, 2036.8, 2338.7, 2716.0, 3112.2,
+           3357.5, 4640.5, 5031.3, 5436.6, 5905.0, 6157.5]
+
+RP_X0, RP_X1 = 4563.0, 6085.9
+DC_Y0, DC_Y1 = 3855.6, 4155.6
+MT_Y0, MT_Y1 = 2961.9, 3741.9
+MT_CX = [RP_X0, 5173.3, 5514.1, 5589.1, 5796.8, RP_X1]
+NOTES_Y = 2800.0
+
+# View centres (original reference coords shifted by dx=-1334, dy=-426)
+DRAW_CX    = 2491.96
+PLAN_CY    = 3037.0
+SECTION_CY = 1250.0
+
+# Text heights
+H_LARGE  = 52.5
+H_NORMAL = 37.7
+H_SMALL  = 28.3
+H_DATA   = 26.3
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  LAYERS / STYLES
+# ─────────────────────────────────────────────────────────────────────────────
+
+LAYER_DEFS = {
+    "D-STR":      {"color": 1,  "ltype": "Continuous", "lw": 20},
+    "D-STR-DIM":  {"color": 7,  "ltype": "Continuous", "lw": 13},
+    "D-BMK":      {"color": 2,  "ltype": "CENTER",     "lw": 9},
+    "D-STR-HTXT": {"color": 7,  "ltype": "Continuous", "lw": 13},
+    "D-MTR":      {"color": 7,  "ltype": "Continuous", "lw": 18},
+    "D-MTR-FRAM": {"color": 7,  "ltype": "Continuous", "lw": 18},
+    "D-MTR-TXT":  {"color": 7,  "ltype": "Continuous", "lw": 18},
+    "D-MTR-MTXT": {"color": 7,  "ltype": "Continuous", "lw": 18},
+    "D-TTL-TXT":  {"color": 7,  "ltype": "Continuous", "lw": 18},
+    "D-TTL":      {"color": 2,  "ltype": "Continuous", "lw": -3},
+}
+
+
+def setup_doc(doc):
+    if "CENTER" not in [lt.dxf.name for lt in doc.linetypes]:
+        doc.linetypes.add("CENTER",
+                          pattern=[50.8, 31.75, -6.35, 6.35, -6.35],
+                          description="Center ____ _ ____ _ ____ _ ____ _ ____ _ ____")
+    for name, p in LAYER_DEFS.items():
+        layer = doc.layers.get(name) if name in doc.layers else doc.layers.add(name)
+        layer.color = p["color"]
+        layer.dxf.linetype = p["ltype"]
+        if p["lw"] != -3:
+            layer.dxf.lineweight = p["lw"]
+    for sname, font in [("Arial", "arial.ttf"), ("ArialNar", "ARIALN.TTF")]:
+        if sname not in [s.dxf.name for s in doc.styles]:
+            doc.styles.add(sname, font=font)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  PRIMITIVES
+# ─────────────────────────────────────────────────────────────────────────────
+
+def ln(msp, x0, y0, x1, y1, layer):
+    msp.add_line((x0, y0), (x1, y1), dxfattribs={"layer": layer})
+
+
+def box(msp, x0, y0, x1, y1, layer):
+    ln(msp, x0,y0,x1,y0,layer); ln(msp, x1,y0,x1,y1,layer)
+    ln(msp, x1,y1,x0,y1,layer); ln(msp, x0,y1,x0,y0,layer)
+
+
+def mtext_sym(msp, x, y, raw, h, layer, width=180):
+    """Place an MTEXT entity with raw MTEXT formatting codes (for subscripts etc.)."""
+    mt = msp.add_mtext("X", dxfattribs={
+        "layer": layer,
+        "char_height": h,
+        "width": width,
+        "attachment_point": 5,   # middle-centre
+        "style": "Arial",
+    })
+    mt.dxf.insert = (x, y)
+    mt.text = raw   # set raw MTEXT content directly (double backslashes = DXF spec)
+
+
+def tc(msp, x, y, text, h, layer, style="Arial"):
+    msp.add_text(text, dxfattribs={"layer": layer, "height": h, "style": style}
+                 ).set_placement((x, y), align=TextEntityAlignment.MIDDLE_CENTER)
+
+
+def tl(msp, x, y, text, h, layer, style="Arial"):
+    msp.add_text(text, dxfattribs={"layer": layer, "height": h, "style": style}
+                 ).set_placement((x, y), align=TextEntityAlignment.MIDDLE_LEFT)
+
+
+def tr(msp, x, y, text, h, layer, style="Arial"):
+    msp.add_text(text, dxfattribs={"layer": layer, "height": h, "style": style}
+                 ).set_placement((x, y), align=TextEntityAlignment.MIDDLE_RIGHT)
+
+
+def cline(msp, cx, cy, dx, dy):
+    """Centre line through (cx,cy) with half-extents (dx,dy)."""
+    msp.add_line((cx-dx, cy-dy), (cx+dx, cy+dy),
+                 dxfattribs={"layer": "D-BMK", "linetype": "CENTER"})
+
+
+def solid_dot(msp, x, y, r, layer="D-STR-DIM"):
+    """Draw a filled solid dot using a solid hatch on a circular boundary."""
+    import math
+    hatch = msp.add_hatch(color=7, dxfattribs={"layer": layer})
+    hatch.set_solid_fill()
+    # Approximate circle with two 180° arc edges
+    edge_path = hatch.paths.add_edge_path()
+    edge_path.add_arc(center=(x, y), radius=r,
+                      start_angle=0, end_angle=180, ccw=True)
+    edge_path.add_arc(center=(x, y), radius=r,
+                      start_angle=180, end_angle=360, ccw=True)
+
+
+def dim_h(msp, x0, x1, y_dimline, y_obj=None, text="<>", lyr="D-STR-DIM"):
+    """Horizontal linear dimension.
+    x0, x1     : left/right measurement points (object corners).
+    y_dimline  : y position of the dimension line.
+    y_obj      : y of the object edge (where extension lines start).
+                 Defaults to y_dimline (no extension line) if not given.
+                 Pass the plate edge y so extension lines reach the object.
+    """
+    y_p = y_obj if y_obj is not None else y_dimline
+    d = msp.add_linear_dim(
+        base=(x0, y_dimline),
+        p1=(x0, y_p),
+        p2=(x1, y_p),
+        angle=0, text=text, dxfattribs={"layer": lyr},
+        override={
+            "dimtxsty": "Arial",
+            "dimtxt":   H_DATA,
+            "dimasz":   15.0,
+            "dimgap":   7.5,
+            "dimexe":   7.5,
+            "dimexo":   7.5,
+            "dimblk":   "open",
+            "dimtad":   3,
+            "dimtih":   0,
+            "dimtoh":   0,
+            "dimzin":   8,
+        })
+    d.render()
+
+
+def dim_v(msp, x_dimline, y0, y1, x_obj=None, x_obj0=None, x_obj1=None, text="<>", lyr="D-STR-DIM"):
+    """Vertical linear dimension.
+    y0, y1     : bottom/top measurement points.
+    x_dimline  : x position of the dimension line.
+    x_obj      : x of the object edge for BOTH extension lines (shorthand).
+    x_obj0     : x of the object edge at y0 (bottom). Overrides x_obj if set.
+    x_obj1     : x of the object edge at y1 (top).    Overrides x_obj if set.
+                 Defaults to x_dimline if neither x_obj nor x_obj0/1 given.
+    """
+    xp0 = x_obj0 if x_obj0 is not None else (x_obj if x_obj is not None else x_dimline)
+    xp1 = x_obj1 if x_obj1 is not None else (x_obj if x_obj is not None else x_dimline)
+    d = msp.add_linear_dim(
+        base=(x_dimline, y0),
+        p1=(xp0, y0),
+        p2=(xp1, y1),
+        angle=90, text=text, dxfattribs={"layer": lyr},
+        override={
+            "dimtxsty": "Arial",
+            "dimtxt":   H_DATA,
+            "dimasz":   15.0,
+            "dimgap":   7.5,
+            "dimexe":   7.5,
+            "dimexo":   7.5,
+            "dimblk":   "open",
+            "dimtad":   3,
+            "dimtih":   0,
+            "dimtoh":   0,
+            "dimzin":   8,
+        })
+    d.render()
+
+
+def dim_diameter(msp, cx, cy, radius, text, lyr="D-STR-DIM"):
+    """
+    Draw a diameter annotation as a diagonal double-arrow line at 45°,
+    from the circle edge at 225° to the circle edge at 45°,
+    with the text label offset perpendicular above the midpoint.
+    """
+    import math
+
+    p1x = cx + radius * math.cos(math.radians(225))
+    p1y = cy + radius * math.sin(math.radians(225))
+    p2x = cx + radius * math.cos(math.radians(45))
+    p2y = cy + radius * math.sin(math.radians(45))
+
+    # Main dimension line
+    msp.add_line((p1x, p1y), (p2x, p2y), dxfattribs={"layer": lyr})
+
+    # Open arrows at each end
+    arr = 15.0
+    wing = math.radians(15)
+    for tip_x, tip_y, toward_deg in [(p1x, p1y, 45), (p2x, p2y, 225)]:
+        base_angle = math.radians(toward_deg)
+        for sign in (+1, -1):
+            wx = tip_x + arr * math.cos(base_angle + sign * wing)
+            wy = tip_y + arr * math.sin(base_angle + sign * wing)
+            msp.add_line((tip_x, tip_y), (wx, wy), dxfattribs={"layer": lyr})
+
+    # Text label offset perpendicular (135° from line direction) above midpoint
+    mid_x = (p1x + p2x) / 2
+    mid_y = (p1y + p2y) / 2
+    off = H_DATA * 0.8
+    tx = mid_x + off * math.cos(math.radians(135))
+    ty = mid_y + off * math.sin(math.radians(135))
+    msp.add_text(
+        text, dxfattribs={
+            "layer":    lyr,
+            "height":   H_DATA,
+            "style":    "ArialNar",
+            "rotation": 45,
+        }).set_placement((tx, ty), align=ezdxf.enums.TextEntityAlignment.LEFT)
+
+
+
+
+def hatch_r(msp, x0, y0, x1, y1, pat="ANSI31", scale=1.0, angle=0):
+    h = msp.add_hatch(color=253, dxfattribs={"layer": "D-STR"})
+    h.paths.add_polyline_path([(x0,y0),(x1,y0),(x1,y1),(x0,y1)], is_closed=True)
+    h.set_pattern_fill(pat, scale=scale, angle=angle)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  BORDERS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def draw_borders(msp):
+    box(msp, SH_X0, SH_Y0, SH_X1, SH_Y1, "D-TTL")
+    box(msp, IB_X0, IB_Y0, IB_X1, IB_Y1, "D-TTL")
+    mk = 150
+    for mx in [IB_X0, IB_X1]:
+        ln(msp, mx, SH_Y1, mx, SH_Y1-mk, "D-TTL")
+        ln(msp, mx, SH_Y0, mx, SH_Y0+mk, "D-TTL")
+    for my in [IB_Y0, IB_Y1]:
+        ln(msp, SH_X0, my, SH_X0+mk, my, "D-TTL")
+        ln(msp, SH_X1, my, SH_X1-mk, my, "D-TTL")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  TITLE BLOCK  –  exact reproduction of Frame.dxf
+#
+#  DXF coordinate system (0,0 = bottom-left of inner border):
+#    Frame width  = 6007.50  (= IB_X1 - IB_X0)
+#    Frame height = 377.36   (= title block height above IB_Y0)
+#
+#  Column X (from DXF, offset from IB_X0):
+#    C0=0    C1=2762.24  C2=4245.25  C3=4636.08
+#    C4=5041.29  C5=5509.77  C6=5762.22  C7=6007.50
+#
+#  Row Y (from DXF, offset from IB_Y0):
+#    R0=0    R1=94.34    R2=210.60   R3=283.02   R4=377.36
+#
+#  Additional lines (from DXF):
+#    y=210.60  from x=5509.77 to x=5762.22   (col5-col6 only)
+#    y=94.34   from x=4245.25 to x=5509.77   (col2-col5 only)
+#    x=4636.08 from y=0 to y=94.34           (row1 only)
+#    x=5041.29 from y=0 to y=94.34           (row1 only)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def draw_title_block(msp, b):
+    ox = IB_X0   # x offset: DXF x=0 → sheet x=IB_X0
+    oy = IB_Y0   # y offset: DXF y=0 → sheet y=IB_Y0
+
+    def x(v): return ox + v
+    def y(v): return oy + v
+
+    # ── Column and row positions ───────────────────────────────────────────
+    C = [x(v) for v in [0, 2762.24, 4245.25, 4636.08, 5041.29,
+                         5509.77, 5762.22, 6007.50]]
+    R = [y(v) for v in [0, 94.34, 210.60, 283.02, 377.36]]
+
+    L = "D-TTL"       # yellow layer for all lines
+    T = "D-TTL-TXT"   # white layer for text
+
+    # ── Outer frame lines (full width/height) ─────────────────────────────
+    ln(msp, C[0], R[0], C[7], R[0], L)   # bottom
+    ln(msp, C[0], R[4], C[7], R[4], L)   # top
+    ln(msp, C[0], R[0], C[0], R[4], L)   # far left  (= IB_X0, already drawn by borders)
+    ln(msp, C[7], R[0], C[7], R[4], L)   # far right (= IB_X1)
+
+    # ── Full-height vertical lines ────────────────────────────────────────
+    ln(msp, C[1], R[0], C[1], R[4], L)   # x=2762
+    ln(msp, C[2], R[0], C[2], R[4], L)   # x=4245
+    ln(msp, C[5], R[0], C[5], R[4], L)   # x=5509 (full height)
+    ln(msp, C[6], R[0], C[6], R[4], L)   # x=5762
+
+    # ── Partial vertical lines ────────────────────────────────────────────
+    ln(msp, C[3], R[0], C[3], R[1], L)   # x=4636  only row1
+    ln(msp, C[4], R[0], C[4], R[1], L)   # x=5041  only row1
+
+    # ── Full-width horizontal lines ───────────────────────────────────────
+    ln(msp, C[1], R[3], C[7], R[3], L)   # y=283 (full)
+
+    # ── Partial horizontal lines ──────────────────────────────────────────
+    ln(msp, C[2], R[1], C[5], R[1], L)   # y=94  from C2 to C5
+    ln(msp, C[5], R[2], C[6], R[2], L)   # y=210 C5-C6 (extra line matching DXF)
+
+    # ── Helper functions ──────────────────────────────────────────────────
+    def cy(r0, r1): return (R[r0] + R[r1]) / 2
+    def cx_(c0, c1): return (C[c0] + C[c1]) / 2
+
+    # ── ROW 4 (top, y=R3-R4): header row ─────────────────────────────────
+    # "Title" header spanning whole left panel C0-C1
+    # "Project Title" label C1-C2
+    tl(msp, (C[1]+C[2])/2-277/2, cy(3,4), "Project Title",  H_NORMAL, T)
+    # "Drawing Detail" label C2-C5
+    tl(msp, (C[2]+C[5])/2-344/2, cy(3,4), "Drawing Detail", H_NORMAL, T)
+    # "Date" label C6-C7
+    tc(msp, cx_(6,7), cy(3,4), "Date",           H_NORMAL, T)
+
+    # ── ROW 3 (y=R2-R3) ───────────────────────────────────────────────────
+    # Labels left panel C0: "PREPARED BY", "CHECKED BY", "APPROVED BY"
+    # These span rows 1-3 in the left panel as 3 equal sub-rows
+    sub_h = (R[3] - R[0]) / 3
+
+    # "Name" C1, "Signature" C2? No - from DXF there's no col2 in rows 1-3
+    # The header row at R3-R4 has: Title | Name | Sig | Date | Project | Detail | | Date
+    # Wait - re-check: no columns between C1 and C2 in rows 1-3 (no vertical line)
+    # So rows 1-3 left of C2 span C0-C2 for logo area
+    # Actually C1 exists full height, so:
+    # Col C0-C1: logo + PREPARED/CHECKED/APPROVED
+    # Col C1-C2: Name + Signature area (no horizontal separators)
+
+    # "Rev. No.:" in C5 area at row 3
+    tl(msp, (C[5] + C[6]) / 2-130/2, cy(2,3), "Rev. No. :", H_DATA, T, style="ArialNar")
+
+    # "Drawing Title:" in C2 area at row 3
+    tl(msp, C[2]+20, cy(2,3), "Drawing Title:", H_NORMAL, T)
+
+    # ── ROW 2 (y=R1-R2): data row ─────────────────────────────────────────
+    # PREPARED BY value: "KAWAKIN CORE-TECH" centred in C1-C2 at sub-row height
+    # Date value
+    tc(msp, cx_(6,7), cy(1,2), b["sign_date"],   H_SMALL, T)
+    # Project name (Durres Tower) in C1 rows 1-3
+    tc(msp, cx_(1,2), cy(1,3), b["project"],     H_LARGE, T, style="ArialNar")
+    # Drawing title (bearing type) in C2-C5
+    tc(msp, cx_(2,5), cy(1,3),
+       f"Slider bearing (Type {b['type']})", H_LARGE, T, style="ArialNar")
+    # Rev value in C5-C6 (spans rows 1-2 in the split cell)
+    tc(msp, cx_(5,6), cy(0,2), f"Rev.{b['rev']}", H_NORMAL, T)
+
+    # ── ROW 1 (y=R0-R1): bottom data row ──────────────────────────────────
+    # Scale in C2 (x=4245-4636)
+    tl(msp, C[2]+20, cy(0,1), "Scale:",           H_DATA, T, style="ArialNar")
+    tl(msp, C[2]+140, cy(0,1), "1 : 15",          H_DATA, T, style="ArialNar")
+    # Drawing No. in C3 (x=4636-5041)
+    tl(msp, C[3]+20, cy(0,1), f"Drawing No. : {b['drawing_no']}", H_DATA, T, style="ArialNar")
+    # Sheet No. in C4 (x=5041-5509)
+    tl(msp, C[4]+20, cy(0,1), "Sheet No. :",      H_DATA, T, style="ArialNar")
+
+    # ── LOGO: insert PNG images referenced from DXF bounding boxes ────────
+    _draw_logo(msp, ox, oy)
+
+
+def _draw_logo(msp, ox, oy):
+    """
+    Copy all 114 hatch entities from Logos.dxf exactly into the output DXF,
+    offset by (ox, oy) to our sheet coordinate system.
+    Handles both EdgePath (SplineEdge) and PolylinePath hatch boundary types.
+    """
+    import os
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    logo_path = os.path.join(script_dir, 'Logos.dxf')
+    if not os.path.exists(logo_path):
+        logo_path = '/mnt/user-data/uploads/1773992524890_Logos.dxf'
+    if not os.path.exists(logo_path):
+        return
+
+    import ezdxf as _ez
+    src = _ez.readfile(logo_path)
+    src_msp = src.modelspace()
+
+    for src_h in src_msp:
+        if src_h.dxftype() != 'HATCH':
+            continue
+
+        color = src_h.dxf.get('color', 7)
+        h = msp.add_hatch(color=color, dxfattribs={"layer": "D-TTL"})
+        h.set_solid_fill()
+
+        for src_path in src_h.paths:
+            # ── PolylinePath (vertices list) ──────────────────────────────
+            if hasattr(src_path, 'vertices') and not hasattr(src_path, 'edges'):
+                pts = [(v[0] + ox, v[1] + oy) for v in src_path.vertices]
+                h.paths.add_polyline_path(pts, is_closed=src_path.is_closed)
+
+            # ── EdgePath (SplineEdge / LineEdge / ArcEdge) ────────────────
+            elif hasattr(src_path, 'edges'):
+                ep = h.paths.add_edge_path()
+                for edge in src_path.edges:
+                    etype = type(edge).__name__
+                    if etype == 'SplineEdge':
+                        cps = [(cp[0] + ox, cp[1] + oy) for cp in edge.control_points]
+                        knots   = list(edge.knot_values)
+                        weights = list(edge.weights) if edge.weights else []
+                        ep.add_spline(
+                            control_points=cps,
+                            degree=edge.degree,
+                            knot_values=knots   if knots   else None,
+                            weights=weights     if weights else None,
+                            periodic=edge.periodic,
+                        )
+                    elif etype == 'LineEdge':
+                        ep.add_line(
+                            (edge.start[0] + ox, edge.start[1] + oy),
+                            (edge.end[0]   + ox, edge.end[1]   + oy),
+                        )
+                    elif etype == 'ArcEdge':
+                        ep.add_arc(
+                            center=(edge.center[0] + ox, edge.center[1] + oy),
+                            radius=edge.radius,
+                            start_angle=edge.start_angle,
+                            end_angle=edge.end_angle,
+                            ccw=edge.ccw,
+                        )
+
+
+
+
+
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  DESIGN CONDITIONS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def draw_design_conditions(msp, b):
+    """
+    Design conditions table — exact match to reference.
+
+    3 columns (NOT 4):
+      Col1 label  : x 4563.01 -> 5644.96   W=1081
+      Col2 symbol : x 5644.96 -> 5824.96   W=180
+      Col3 val+unit: x 5824.96 -> 6085.89  W=261
+        value  left-aligned at col3_x0 + ~30
+        unit   left-aligned at col3_x0 + 165
+
+    5 rows × 60mm.  Title "Design Condition" 61mm above table top.
+    NO vertical line between value and unit (they share col3).
+    """
+    x0, y0, x1, y1 = RP_X0, DC_Y0, RP_X1, DC_Y1
+    row_h = (y1 - y0) / 5      # 60mm
+
+    # Column separators (from reference)
+    x_sym = x0 + 1081.95       # 5644.96  label | symbol
+    x_vu  = x_sym + 180.0      # 5824.96  symbol | value+unit
+
+    # Within col3: value starts at +30, unit at +165 from x_vu
+    x_val_txt  = x_vu + 30
+    x_unit_txt = x_vu + 165
+
+    # ── Outer box ─────────────────────────────────────────────────────
+    box(msp, x0, y0, x1, y1, "D-MTR-FRAM")
+
+    # ── Horizontal row separators ─────────────────────────────────────
+    for i in range(1, 5):
+        ln(msp, x0, y0 + i*row_h, x1, y0 + i*row_h, "D-MTR-FRAM")
+
+    # ── Vertical separators: label|symbol and symbol|value only ───────
+    # (no line between value and unit — they share the same column)
+    ln(msp, x_sym, y0, x_sym, y1, "D-MTR-FRAM")
+    ln(msp, x_vu,  y0, x_vu,  y1, "D-MTR-FRAM")
+
+    # ── Title ABOVE the table (61mm above top border) ─────────────────
+    tl(msp, x0, y1 + 40, "Design Condition", H_NORMAL, "D-MTR", style="Arial")
+
+    # ── Row data ──────────────────────────────────────────────────────
+    # (label, sym_type, sym_raw, value_str, unit_str)
+    rows = [
+        ("Maximum Vertical Load (Service Limit State)",
+            "mtext", r"\A1;\pi29.6;P{\H0.7x;\S^ Ser;}",
+            str(int(b["p_ser"])), "kN"),
+        ("Maximum Vertical Load (Extreme Limit State)",
+            "mtext", r"\A1;\pi31.8;P{\H0.7x;\S^ Max;}",
+            str(int(b["p_max"])), "kN"),
+        ("Design Displacement",
+            "mtext", r"\A1;{\fSymbol|b0|i0|c2|p18;D}L",
+            f"\u00b1 {int(b['design_disp'])}", "mm"),
+        ("Design Friction Coefficient",
+            "text", "\u03bc",
+            f"{b['mu']:.3f}", ""),
+        ("Design Rotation Angle",
+            "text", "\u03b8u",
+            f"{b['theta']:.2f}", "rad"),
+    ]
+
+    x_sym_c = (x_sym + x_vu) / 2   # centre of symbol column
+
+    for i, (lbl, sym_type, sym_raw, val, unit) in enumerate(rows):
+        ym = y1 - (i + 0.5) * row_h
+
+        # Label (col1, left-aligned)
+        tl(msp, x0 + 37, ym, lbl, H_DATA, "D-MTR-TXT")
+
+        # Symbol (col2, always centred)
+        if sym_type == "mtext":
+            mtext_sym(msp, x_sym_c, ym, sym_raw, H_DATA, "D-STR-DIM",
+                      width=x_vu - x_sym)
+        else:
+            tc(msp, x_sym_c, ym, sym_raw, H_DATA, "D-MTR-TXT", style="Arial")
+
+        # Value (col3 left portion)
+        tl(msp, x_val_txt, ym, val, H_DATA, "D-MTR-MTXT", style="Arial")
+
+        # Unit (col3 right portion)
+        if unit:
+            tl(msp, x_unit_txt, ym, unit, H_DATA, "D-MTR-TXT")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  MATERIAL TABLE
+# ─────────────────────────────────────────────────────────────────────────────
+ 
+def draw_material_table(msp, b):
+    """
+    Material table — exact match to reference.
+ 
+    6 columns (7 vertical lines incl. outer):
+      No.    : 4563.01 -> 4643.01   W=80
+      Name   : 4643.01 -> 5173.27   W=530.26
+      Sign   : 5173.27 -> 5514.07   W=340.80
+      Q'ty   : 5514.07 -> 5589.07   W=75.00
+      Weight : 5589.07 -> 5796.82   W=207.75
+      Note   : 5796.82 -> 6085.89   W=289.07
+ 
+    Row structure (top → bottom):
+      Header row     y=3681.9 -> 3741.9  h=60
+      Double sep     y=3679.1 and y=3681.9
+      Item 1 (POT)   y=3561.9 -> 3621.9  <- top data row
+      ...
+      Item 11        y=3021.9 -> 3081.9  <- bottom data row
+      Total row      y=2961.9 -> 3021.9
+    """
+    VX = [4563.01, 4643.01, 5173.27, 5514.07, 5589.07, 5796.82, 6085.89]
+    x0, x1 = VX[0], VX[-1]
+ 
+    Y_BOT   = 2961.9
+    Y_TOTAL = 3021.9   # total row top = item 11 bottom
+    ROW_H   = 60.0
+    Y_SEP_B = 3679.1   # double-line gap bottom
+    Y_SEP_T = 3681.9   # double-line gap top = header bottom
+    Y_HDR_T = Y_SEP_T + ROW_H  # = 3741.9
+ 
+    def cx(ci):   return (VX[ci] + VX[ci+1]) / 2
+    def cx_l(ci): return VX[ci] + 15
+ 
+    # ── Outer box ──────────────────────────────────────────────────────
+    box(msp, x0, Y_BOT, x1, Y_HDR_T, "D-MTR-FRAM")
+ 
+    # ── Vertical separators ────────────────────────────────────────────
+    for vx_ in VX[1:-1]:
+        ln(msp, vx_, Y_BOT, vx_, Y_HDR_T, "D-MTR-FRAM")
+ 
+    # ── Horizontal lines ───────────────────────────────────────────────
+    ln(msp, x0, Y_SEP_T, x1, Y_SEP_T, "D-MTR-FRAM")   # header bottom / sep top
+    ln(msp, x0, Y_SEP_B, x1, Y_SEP_B, "D-MTR-FRAM")   # sep bottom (double line)
+    ln(msp, x0, Y_TOTAL, x1, Y_TOTAL, "D-MTR-FRAM")   # total row top
+    for i in range(1, 11):                              # 10 internal data row lines
+        ln(msp, x0, Y_TOTAL + i*ROW_H, x1, Y_TOTAL + i*ROW_H, "D-MTR-FRAM")
+ 
+    # ── "Material Table" title above box ──────────────────────────────
+    tl(msp, x0, Y_HDR_T + 40, "Material Table", H_DATA + 10, "D-STR-DIM")
+ 
+    # ── Header row ─────────────────────────────────────────────────────
+    yh = Y_SEP_T + ROW_H / 2
+    tc(msp, cx(0), yh, "No.",         H_DATA, "D-MTR-TXT", style="Arial")
+    tc(msp, cx(1), yh, "Name",        H_DATA, "D-STR-DIM")
+    tc(msp, cx(2), yh, "Sign",        H_DATA, "D-STR-DIM")
+    tc(msp, cx(3), yh, "Q'ty",        H_DATA, "D-STR-DIM")
+    tc(msp, cx(4), yh, "Weight (kg)", H_DATA, "D-STR-DIM")
+    tc(msp, cx(5), yh, "Note",        H_DATA, "D-STR-DIM")
+ 
+    # ── Data rows (item 1 at top, item 11 at bottom) ───────────────────
+    # Weights pulled from Excel (columns AN–AX); qty for anchor/bolt from geometry
+    anc_qty = str(int(b["anchor_qty"]))
+    bolt_per_plate = str(int(b["bolt_qty"] // 2))   # total / 2 assemblies
+
+    def wt(key):
+        """Format weight: show as integer if round, otherwise 1 decimal."""
+        v = b.get(key, 0)
+        return f"{v:.1f}" if v else "—"
+
+    mat_rows = [
+        ("1",  "POT",               "SM490A",      "1",            wt("w_pot"),         ""),
+        ("2",  "Elastomeric Pad",   "Chloroprene", "1",            wt("w_pad"),         "With Compress Ring"),
+        ("3",  "Piston",            "SM490A",      "1",            wt("w_piston"),      "Or equivalent"),
+        ("4",  "Sealing Ring",      "Chloroprene", "1",            wt("w_seal"),        ""),
+        ("5",  "Sliding Plate",     "Polyamide",   "1",            wt("w_slid_plate"),  ""),
+        ("6",  "Stainless Plate",   "SUS304",      "1",            wt("w_stainless"),   ""),
+        ("7",  "Upper Plate",       "SM490A",      "1",            wt("w_upper_plate"), "Or equivalent"),
+        ("8",  "Anchor Rod",        "S45C",        anc_qty,        wt("w_anchor_rod"),  ""),
+        ("9",  "Hexagon Head Bolt", "SM490A",      bolt_per_plate, wt("w_hh_bolt"),     ""),
+        ("10", "Bottom Sole Plate", "SM490A",      "1",            wt("w_bot_sp"),      "Or equivalent"),
+        ("11", "Top Sole Plate",    "SM490A",      "1",            wt("w_top_sp"),      "Or equivalent"),
+    ]
+
+    for i, (no, name, sign, qty, wt_val, note) in enumerate(mat_rows):
+        # i=0 → item 1 → topmost data row (just below double sep)
+        y_top = Y_SEP_B - i * ROW_H
+        ym = y_top - ROW_H / 2
+
+        tc(msp,  cx(0),    ym, no,     H_DATA, "D-MTR-TXT",  style="Arial")
+        tl(msp,  cx_l(1),  ym, name,   H_DATA, "D-STR-DIM")
+        tl(msp,  cx_l(2),  ym, sign,   H_DATA, "D-MTR-TXT",  style="Arial")
+        tc(msp,  cx(3),    ym, qty,    H_DATA, "D-MTR-MTXT", style="Arial")
+        tr(msp,  VX[5]-15, ym, wt_val, H_DATA, "D-MTR-TXT",  style="Arial")
+        if note:
+            tl(msp, cx_l(5), ym, note, H_DATA-7, "D-STR-DIM")
+
+    # ── Total row — sum directly from Excel weight entries ─────────────
+    weight_keys = ["w_pot","w_pad","w_piston","w_seal","w_slid_plate",
+                   "w_stainless","w_upper_plate","w_anchor_rod","w_hh_bolt",
+                   "w_bot_sp","w_top_sp"]
+    total_w = sum(b.get(k, 0) for k in weight_keys)
+    yt = Y_BOT + ROW_H / 2
+    tl(msp, cx_l(1), yt, "Total Weight",    H_DATA, "D-STR-DIM")
+    tc(msp, cx(5),   yt, "(kg)",            H_DATA, "D-STR-DIM")
+    tr(msp, VX[5]-15, yt, f"{total_w:.1f}", H_DATA, "D-MTR-TXT", style="Arial")
+ 
+ 
+# ─────────────────────────────────────────────────────────────────────────────
+#  NOTES
+# ─────────────────────────────────────────────────────────────────────────────
+
+def draw_notes(msp, b):
+    x0 = RP_X0 + 10; gap = 55
+    notes = [
+        "NOTE:",
+        "1. Minimum compressive strength of bedding grout (Superstructure side) is 35MPa.",
+        "2. Minimum compressive strength of bedding grout (Substructure side) is 35MPa.",
+        "3. Anti-corrosion method of bearing shall be aluminium-magnesium plasma arc",
+        "   spraying (Al 95%, Mg 5% alloy wire) for all the steel components including bolt",
+        "   screws. The film thickness shall not be less than 100um with adhesion of 4.5MPa.",
+    ]
+    for i, note in enumerate(notes):
+        tl(msp, x0, NOTES_Y - i*gap, note, H_DATA, "D-STR-DIM")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  PLAN VIEW  –  exact geometry from reference
+# ─────────────────────────────────────────────────────────────────────────────
+#
+#  The plan view shows the bearing looking DOWN from above (superstructure side).
+#  Reference outer frame: sp_l × sp_l square with double outline (10mm gap).
+#    Outer: cx±655, cy±655   (655 = sp_l/2)
+#    Inner: cx±645, cy±645   (645 = sp_l/2 - 10)
+#  Inner plate outline: sp_w × sp_w square  (cx±410, cy±410)
+#  Sealing ring arcs:   r=275 (piston face), r=299/300 (pot rim)
+#  Anchor bolt circles: Ø48 (rod), Ø77 (clearance hole)
+#  Corner bolt hexagons at ±(4067.96, 4165.96) relative positions
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  HEX NUT GEOMETRY  –  extracted from Bolts.dxf, scaled to real mm
+#  Scale factor = 1.8048 (derived: M36 hex r_dxf=18.285 → r_real=33.00mm, OD=66mm ✓)
+#  Values: (r_inscribed, r_circumscribed) in real mm
+#    r_inscribed    = across-flats / 2   (inner circle of nut plan view)
+#    r_circumscribed = across-corners / 2 (outer circle = nut OD / 2)
+#  M60/M64/M68 at scale=1.0 (separate section in DXF, different drawing scale)
+#  Verified: M36 → r_circ=33.00 → OD=66mm ✓
+# ─────────────────────────────────────────────────────────────────────────────
+
+BOLT_DIMS = {
+    # bolt_d: (r_inscribed, r_circumscribed, plan_recess,
+    #          plate_half, plate_thick,
+    #          shank_half, head_half, head_h,
+    #          chamfer_dy, chamfer_x,
+    #          small_r, small_cy, small_cx,
+    #          large_r, large_cy)
+    #
+    # Plan-view entries (r_inscribed, r_circumscribed, plan_recess) from Bolts.dxf
+    # Side-view entries derived from Bolts_side_view.dxf (M8 and M12 exact)
+    # All other sizes use parametric ratios scaled from M12 exact geometry.
+    #
+    # Ratios (value / d):  plate_half=1.000  plate_thick=0.192  shank_half=0.457
+    #   head_half=0.914  head_h=0.763  chamfer_dy=0.833  chamfer_x=0.792
+    #   small_r=0.405  small_cy=0.429  small_cx=0.686  large_r=1.513  large_cy=0.679
+
+     6: ( 5.000,  6.250, 0.4765,   6.000, 1.152,  2.742,  5.484, 4.576,  4.998, 4.752,  2.430, 2.574, 4.116, 9.078, 4.074),
+     8: ( 6.500,  8.500, 0.9944,   8.500, 1.600,  3.753,  7.506, 5.919,  6.500, 6.500,  3.323, 3.177, 5.630,12.419, 5.920),  # M8 exact from DXF
+    10: ( 8.500, 10.500, 0.6850,  10.000, 1.917,  4.571,  9.142, 7.626,  8.333, 7.917,  4.047, 4.287, 6.857,15.127, 6.793),
+    12: ( 9.500, 12.000, 1.0303,  12.000, 2.300,  5.485, 10.970, 9.151, 10.000, 9.500,  4.856, 5.144, 8.228,18.152, 8.152),  # M12 exact from DXF
+    14: (11.000, 14.000, 1.2983,  14.000, 2.683,  6.400, 12.799,10.676, 11.667,11.083,  5.665, 6.001, 9.600,21.178, 9.510),
+    16: (12.000, 15.000, 1.1436,  16.000, 3.067,  7.314, 14.627,12.202, 13.333,12.667,  6.475, 6.859,10.971,24.203,10.869),
+    18: (13.500, 17.000, 1.4115,  18.000, 3.450,  8.228, 16.456,13.727, 15.000,14.250,  7.284, 7.716,12.343,27.228,12.227),
+    20: (15.000, 18.500, 1.1795,  20.000, 3.833,  9.142, 18.284,15.252, 16.667,15.833,  8.094, 8.574,13.714,30.254,13.586),
+    22: (16.000, 19.500, 1.0248,  22.000, 4.217, 10.056, 20.113,16.777, 18.333,17.417,  8.903, 9.431,15.085,33.279,14.945),
+    24: (18.000, 22.000, 1.2154,  24.000, 4.600, 10.970, 21.941,18.302, 20.000,19.000,  9.713,10.289,16.457,36.305,16.303),
+    27: (20.500, 25.000, 1.3286,  27.000, 5.175, 12.342, 24.684,20.590, 22.500,21.375, 10.927,11.575,18.514,40.843,18.341),
+    30: (23.652, 27.071, 1.1000,  30.000, 5.750, 13.713, 27.426,22.878, 25.000,23.750, 12.141,12.861,20.571,45.381,20.379),
+    33: (26.359, 29.779, 1.1000,  33.000, 6.325, 15.085, 30.169,25.166, 27.500,26.125, 13.355,14.147,22.628,49.919,22.417),
+    36: (27.500, 33.000, 1.2500,  33.000, 6.000, 15.875, 31.750, 26.276, 29.000, 23.813, 12.9276, 16.072, 23.813, 47.625, 18.625),  # M36 exact from DXF
+    39: (31.285, 35.193, 1.1000,  39.000, 7.475, 17.827, 35.654,29.741, 32.500,30.875, 15.783,16.719,26.742,59.995,26.493),
+    42: (33.504, 37.900, 1.1000,  42.000, 8.050, 19.199, 38.397,32.029, 35.000,33.250, 16.997,18.006,28.800,63.533,28.531),
+    45: (36.212, 40.607, 1.1000,  45.000, 8.625, 20.570, 41.139,34.317, 37.500,35.625, 18.212,19.292,30.857,68.071,30.569),
+    48: (38.430, 43.314, 1.1000,  48.000, 9.200, 21.941, 43.882,36.605, 40.000,38.000, 19.426,20.578,32.914,72.610,32.608),
+    52: (42.039, 46.924, 1.1000,  52.000, 9.967, 23.769, 47.538,39.655, 43.333,41.167, 21.045,22.292,35.657,78.699,35.323),
+    56: (45.160, 50.533, 1.1000,  56.000,10.733, 25.598, 51.195,42.706, 46.667,44.333, 22.663,24.006,38.400,84.711,38.043),
+    60: (45.000, 55.000, 1.1000,  60.000,11.500, 27.426, 54.851,45.756, 50.000,47.500, 24.282,25.719,41.143,90.762,40.758),
+    64: (47.500, 57.500, 1.1000,  64.000,12.267, 29.255, 58.508,48.806, 53.333,50.667, 25.901,27.433,43.886,96.814,43.475),
+    68: (48.500, 60.000, 1.1000,  68.000,13.033, 31.084, 62.164,51.857, 56.667,53.833, 27.520,29.147,46.629,102.865,46.193),
+    72: (59.106, 64.971, 1.1000,  72.000,13.800, 32.913, 65.821,54.907, 60.000,57.000, 29.138,30.861,49.371,108.916,48.912),
+    76: (62.715, 68.581, 1.1000,  76.000,14.567, 34.741, 69.477,57.958, 63.333,60.167, 30.757,32.574,52.114,114.967,51.629),
+    80: (65.874, 72.190, 1.1000,  80.000,15.333, 36.570, 73.134,61.008, 66.667,63.333, 32.376,34.288,54.857,121.018,54.344),
+}
+
+
+def get_nut_dims(bolt_d_mm):
+    """
+    Return (r_inner, r_hex_circ, plan_recess) for a given bolt nominal diameter in mm.
+    Values taken from BOLT_DIMS table (plan-view columns 0-2).
+    Interpolates linearly for sizes not in table.
+    """
+    m = int(round(bolt_d_mm))
+    sizes = sorted(BOLT_DIMS.keys())
+
+    if m in BOLT_DIMS:
+        return BOLT_DIMS[m][0], BOLT_DIMS[m][1], BOLT_DIMS[m][2]
+
+    lo = max((s for s in sizes if s <= m), default=sizes[0])
+    hi = min((s for s in sizes if s >= m), default=sizes[-1])
+    if lo == hi:
+        return BOLT_DIMS[lo][0], BOLT_DIMS[lo][1], BOLT_DIMS[lo][2]
+    t = (m - lo) / (hi - lo)
+    ri     = BOLT_DIMS[lo][0] + t * (BOLT_DIMS[hi][0] - BOLT_DIMS[lo][0])
+    ro     = BOLT_DIMS[lo][1] + t * (BOLT_DIMS[hi][1] - BOLT_DIMS[lo][1])
+    recess = BOLT_DIMS[lo][2] + t * (BOLT_DIMS[hi][2] - BOLT_DIMS[lo][2])
+    return ri, ro, recess
+
+
+def get_bolt_side_dims(bolt_d_mm):
+    """
+    Return side-view geometry tuple for a given bolt nominal diameter in mm.
+    Columns 3-14 of BOLT_DIMS:
+      plate_half, plate_thick,
+      shank_half, head_half, head_h,
+      chamfer_dy, chamfer_x,
+      small_r, small_cy, small_cx,
+      large_r, large_cy
+    Interpolates linearly for sizes not in table.
+    """
+    m = int(round(bolt_d_mm))
+    sizes = sorted(BOLT_DIMS.keys())
+
+    if m in BOLT_DIMS:
+        return BOLT_DIMS[m][3:]
+
+    lo = max((s for s in sizes if s <= m), default=sizes[0])
+    hi = min((s for s in sizes if s >= m), default=sizes[-1])
+    if lo == hi:
+        return BOLT_DIMS[lo][3:]
+    t = (m - lo) / (hi - lo)
+    return tuple(
+        BOLT_DIMS[lo][i] + t * (BOLT_DIMS[hi][i] - BOLT_DIMS[lo][i])
+        for i in range(3, len(BOLT_DIMS[lo]))
+    )
+
+
+def draw_bolt_side_view(msp, cx, cy, bolt_d_mm, flip=False, layer="D-STR"):
+    """
+    Draw side view of a hex bolt at (cx, cy).
+
+    cy = plate contact face (where bolt head meets the plate).
+    flip=False → head goes DOWNWARD from cy  (TOP plate bolts)
+    flip=True  → head goes UPWARD   from cy  (BOT plate bolts)
+
+    Geometry (derived from M36 DXF, head going UP from plate_y=0):
+      plate strip   : ±plate_half wide, plate_thick thick, INTO plate (opposite to head)
+      lower section : ±plate_half wide, from cy to cy+plate_thick (step section)
+      upper section : ±head_half wide, from cy+plate_thick to cy+head_h
+      shank lines   : ±shank_half, from cy+plate_thick to cy+head_h
+      step H lines  : at cy+plate_thick (±plate_half outer, ±head_half inner)
+      head tip H    : horizontal at cy (plate face = bottom of head)
+      small arcs    : rounded top corners, centre at (±small_cx, cy+small_cy)
+                      connecting (±head_half, cy+head_h) over peak to (±shank_half, cy+head_h)
+      large arc     : underhead fillet between shanks, centre at (cx, cy-large_cy)
+                      connecting (±shank_half, cy+head_h) — concave from above
+    """
+    import math
+    (plate_half, plate_thick,
+     shank_half, head_half, head_h,
+     chamfer_dy, chamfer_x,
+     small_r, small_cy_off, small_cx_off,
+     large_r, large_cy_off) = get_bolt_side_dims(bolt_d_mm)
+
+    # s=+1: head goes down (flip=False), s=-1: head goes up (flip=True)
+    s = 1 if not flip else -1
+
+    def yd(off): return cy - s * off   # into head direction (positive off = toward head tip)
+    def yu(off): return cy + s * off   # into plate direction
+
+    # ── Head bottom H line (at cy = plate face, full outer width) ─────────
+    msp.add_line((cx - plate_half, cy), (cx + plate_half, cy),
+                 dxfattribs={"layer": layer})
+
+    # ── Lower section vertical lines (±plate_half, from cy to cy+plate_thick) ─
+    for hx in (-plate_half, +plate_half):
+        msp.add_line((cx + hx, cy), (cx + hx, yd(plate_thick)),
+                     dxfattribs={"layer": layer})
+
+    # ── Step H lines (at cy+plate_thick): outer ±plate_half, inner ±head_half ─
+    msp.add_line((cx - plate_half, yd(plate_thick)),
+                 (cx + plate_half, yd(plate_thick)), dxfattribs={"layer": layer})
+    msp.add_line((cx - head_half,  yd(plate_thick)),
+                 (cx + head_half,  yd(plate_thick)), dxfattribs={"layer": layer})
+
+    # ── Upper section: outer walls ±head_half (from step to head_h) ───────
+    for hx in (-head_half, +head_half):
+        msp.add_line((cx + hx, yd(plate_thick)), (cx + hx, yd(head_h)),
+                     dxfattribs={"layer": layer})
+
+    # ── Shank lines ±shank_half (from step to head_h) ─────────────────────
+    for sx in (-shank_half, +shank_half):
+        msp.add_line((cx + sx, yd(plate_thick)), (cx + sx, yd(head_h)),
+                     dxfattribs={"layer": layer})
+
+    # ── Small arcs: rounded top corners connecting outer wall to shank ────
+    # flip=False (head DOWN): arcs open downward → angles 232.1->307.9
+    # flip=True  (head UP):   arcs open upward   → angles 52.1->127.9
+    if not flip:
+        sa_start, sa_end = 232.1, 307.9
+    else:
+        sa_start, sa_end = 52.1, 127.9
+    for sign in (-1, +1):
+        msp.add_arc(center=(cx + sign * small_cx_off, yd(small_cy_off)),
+                    radius=small_r, start_angle=sa_start, end_angle=sa_end,
+                    dxfattribs={"layer": layer})
+
+    # ── Large arc: underhead fillet between shanks ─────────────────────────
+    # Centre into plate (yu direction), arc spans shank tops in head direction
+    # flip=False (head DOWN): centre is yu(large_cy_off) = cy + large_cy_off → angles 250.5->289.5
+    # flip=True  (head UP):   centre is yu(large_cy_off) = cy - large_cy_off → angles 70.5->109.5
+    large_arc_cy = yu(large_cy_off)
+    if not flip:
+        msp.add_arc(center=(cx, large_arc_cy), radius=large_r,
+                    start_angle=250.5, end_angle=289.5,
+                    dxfattribs={"layer": layer})
+    else:
+        msp.add_arc(center=(cx, large_arc_cy), radius=large_r,
+                    start_angle=70.5, end_angle=109.5,
+                    dxfattribs={"layer": layer})
+
+    # ── H line at arc peak (chamfer_dy = arc top horizontal) ──────────────
+    msp.add_line((cx - chamfer_x, yd(chamfer_dy)),
+                 (cx + chamfer_x, yd(chamfer_dy)), dxfattribs={"layer": layer})
+
+    # ── D-BMK centreline ──────────────────────────────────────────────────
+    cline_half = chamfer_dy + plate_thick + 5
+    cline(msp, cx, cy, 0, cline_half)
+
+
+def draw_hex_nut(msp, cx, cy, bolt_d_mm, layer="D-STR"):
+    """
+    Draw plan view of a hex nut centred at (cx, cy) using Bolts.dxf geometry:
+      - Outer circle  = across-corners (circumscribed) circle  r_outer
+      - Hexagon       = nut shape, vertices on r_outer circle
+      - Inner circle  = across-flats (inscribed) circle  r_inner
+    All on the specified layer.
+    """
+    import math
+    r_inner, r_outer, recess_s = get_nut_dims(bolt_d_mm)
+
+    # Outer circle = across-corners (nut OD/2)
+    msp.add_circle((cx, cy), radius=r_outer, dxfattribs={"layer": layer})
+
+    # Hexagon — vertices on r_outer, flat-top (first vertex at 90°)
+    hex_pts = []
+    for k in range(6):
+        angle = math.radians(30 + k * 60)
+        hex_pts.append((cx + (r_outer-recess_s) * math.cos(angle),
+                        cy + (r_outer-recess_s) * math.sin(angle)))
+    msp.add_lwpolyline(hex_pts, close=True, dxfattribs={"layer": layer})
+
+    # Inner circle = across-flats (inscribed circle)
+    msp.add_circle((cx, cy), radius=r_inner, dxfattribs={"layer": layer})
+
+    return r_outer
+
+
+def draw_hex_nut_with_clines(msp, cx, cy, bolt_d_mm, layer="D-STR"):
+    """Draw hex nut with cross centre lines."""
+    rw = draw_hex_nut(msp, cx, cy, bolt_d_mm, layer)
+    cline(msp, cx, cy, rw + 15, 0)
+    cline(msp, cx, cy, 0, rw + 15)
+
+
+def draw_stainless_plate(msp, cx, cy, b, layer="D-STR"):
+    """
+    Draw the stainless steel plate on the RIGHT half of the plan view
+    (superstructure / top view side).
+
+    Shape: octagon derived from a square by cutting all 4 corners at 45°.
+      Base square size = slid_l - 2 * slid_edge  (inset from the stainless slot)
+      Chamfer size     = slid_recess              (distance from corner along each edge)
+
+    The plate is split at the centreline (cx): only the right half is drawn,
+    mirroring the convention in the reference DXF where:
+      - LEFT  half = bottom/substructure view (no stainless plate visible)
+      - RIGHT half = top/superstructure view  (stainless plate shown)
+
+    Vertices of the right half (offsets from cx, cy):
+      P1: (0,              +ph)           top, at centreline
+      P2: (+(ph - recess), +ph)           top edge, chamfer start
+      P3: (+ph,            +(ph - recess)) right side, chamfer end (top-right)
+      P4: (+ph,            -(ph - recess)) right side, chamfer end (bot-right)
+      P5: (+(ph - recess), -ph)           bottom edge, chamfer start
+      P6: (0,              -ph)           bottom, at centreline
+
+    where ph = slid_l/2 - slid_edge  (plate half-size after edge inset)
+    """
+    slid_half = b["slid_l"] / 2          # e.g. 1290/2 = 645
+    edge      = b["slid_edge"]           # e.g. 10mm
+    recess    = b["slid_recess"]         # e.g. 325mm
+    ph        = slid_half - edge         # plate half = 635
+
+    pts = [
+        (cx + 0,           cy + ph),
+        (cx + (ph-recess), cy + ph),
+        (cx + ph,          cy + (ph-recess)),
+        (cx + ph,          cy - (ph-recess)),
+        (cx + (ph-recess), cy - ph),
+        (cx + 0,           cy - ph),
+    ]
+    msp.add_lwpolyline(pts, close=False, dxfattribs={"layer": layer})
+
+
+def draw_plan_view(msp, b):
+    """
+    Plan view matching the Rev.4 DXF geometry.
+
+    LEFT half  — view from BELOW (substructure): arc on left semicircle (90→270°),
+                 anchor holes at ±anchor_dist/2, connection bolt pairs near corners.
+    RIGHT half — view from ABOVE (superstructure): bolt pairs near corners,
+                 anchor holes at ±anchor_dist/2.
+
+    Bolt pair geometry (per corner, from stainless plate edge):
+      near = slid_l/2 - bolt_edge
+      far  = slid_l/2 - bolt_edge - bolt_dist/√2
+      r1   = bolt_edge / 2          (washer outer radius)
+      r2   = r1 * 1.2               (annotation circle)
+
+    All geometry on layer D-STR (red). Dimensions: outermost 1310×820 only.
+    """
+    import math as _math
+    sp_l = b["sp_l"]; sp_w = b["sp_w"]
+    cx, cy = DRAW_CX, PLAN_CY
+    half_l = sp_l / 2    # 655
+    half_w = sp_w / 2    # 410
+    THICK  = 10
+
+    LYR = "D-STR"
+
+    # ── Plate outlines ────────────────────────────────────────────────
+    # Outer sole plate double outline (sp_l × sp_l)
+    _rect_lwpoly(msp, cx-half_l, cy-half_l, cx+half_l, cy+half_l, LYR)
+    _rect_lwpoly(msp, cx-half_l+THICK, cy-half_l+THICK,
+                      cx+half_l-THICK, cy+half_l-THICK, LYR)
+    # Inner backing plate double outline (sp_w × sp_w)
+    _rect_lwpoly(msp, cx-half_w, cy-half_w, cx+half_w, cy+half_w, LYR)
+    _rect_lwpoly(msp, cx-half_w+THICK, cy-half_w+THICK,
+                      cx+half_w-THICK, cy+half_w-THICK, LYR)
+
+    # ── Pot — single circle (pot OD), LEFT semicircle ────────────────
+    r_pot = b["pot_od"] / 2
+    msp.add_arc(center=(cx, cy), radius=r_pot,
+                start_angle=90, end_angle=270,
+                dxfattribs={"layer": LYR})
+
+    # ── Centre lines ──────────────────────────────────────────────────
+    cline(msp, cx, cy, half_l + 100, 0)
+    cline(msp, cx, cy, 0, half_l + 100)
+
+    # ── RIGHT half — connection bolts (TOP / superstructure side) ───────
+    # Reference plate = stainless sliding plate (slid_l × slid_l)
+    # Edge distances for TOP bolts (AQ=1st edge, AR=2nd edge)
+    slid_h       = b["slid_l"] / 2
+    e1t = b["bolt_edge1_top"]; e2t = b["bolt_edge2_top"]
+    bolt_d       = b["bolt_d"]
+    near_top = slid_h - min(e1t, e2t)   # near bolt: small edge from plate edge
+    far_top  = slid_h - max(e1t, e2t)   # far bolt: large edge from plate edge
+
+    def bolt_pair_top(ox1, oy1, ox2, oy2):
+        for ox, oy in [(ox1,oy1),(ox2,oy2)]:
+            draw_hex_nut_with_clines(msp, cx+ox, cy+oy, bolt_d, LYR)
+
+    for sx, sy in [(+1,+1),(+1,-1)]:
+        bolt_pair_top(sx*far_top,  sy*near_top,
+                      sx*near_top, sy*far_top)
+
+    # ── LEFT half — anchor holes (top plate, 2 left corners) ──────────
+    r_anc   = b["anchor_rod_d"] / 2
+    anc_top = b["anchor_dist"] / 2
+    for ax, ay in [(-anc_top,-anc_top),(-anc_top,+anc_top)]:
+        msp.add_circle((cx+ax, cy+ay), radius=r_anc, dxfattribs={"layer": LYR})
+        cline(msp, cx+ax, cy+ay, r_anc+15, 0)
+        cline(msp, cx+ax, cy+ay, 0, r_anc+15)
+
+    # ── LEFT half — connection bolts (BOT / substructure / POT plate) ────
+    # Edge distances for BOT bolts (AS=1st edge, AT=2nd edge)
+    pot_h        = b["pot_pl"] / 2
+    e1b = b["bolt_edge1_bot"]; e2b = b["bolt_edge2_bot"]
+    near_bot = pot_h - min(e1b, e2b)
+    far_bot  = pot_h - max(e1b, e2b)
+
+    def bolt_pair_bot(ox1, oy1, ox2, oy2):
+        for ox, oy in [(ox1,oy1),(ox2,oy2)]:
+            draw_hex_nut_with_clines(msp, cx+ox, cy+oy, bolt_d, LYR)
+
+    for sx, sy in [(-1,+1),(-1,-1)]:
+        bolt_pair_bot(sx*far_bot,  sy*near_bot,
+                      sx*near_bot, sy*far_bot)
+
+    # ── LEFT half — anchor holes (inner plate, 2 right corners) ─────────
+    anc_bot = b["anchor_dist_bot"] / 2
+    for ax, ay in [(+anc_bot,+anc_bot),(+anc_bot,-anc_bot)]:
+        msp.add_circle((cx+ax, cy+ay), radius=r_anc, dxfattribs={"layer": LYR})
+        cline(msp, cx+ax, cy+ay, r_anc+15, 0)
+        cline(msp, cx+ax, cy+ay, 0, r_anc+15)
+
+    # ── POT outer wall chamfer lines (LEFT half = substructure view) ──
+    # These represent the chamfered corners of the POT inner plate (pot_pl × pot_pl).
+    # Visible on the left half only (view from below).
+    pot_half = b["pot_pl"] / 2   # e.g. 800/2 = 400
+    chf = b["chamfer"]  # POT outer plate chamfer (V=21)
+    for sx, sy in [(-1,+1),(-1,-1)]:
+        ln(msp, cx + sx*(pot_half - chf), cy + sy*pot_half,
+                cx + sx*pot_half,          cy + sy*(pot_half - chf), LYR)
+
+    # ── Stainless plate (RIGHT half = superstructure view) ───────────
+    draw_stainless_plate(msp, cx, cy, b, layer="D-STR")
+
+    # ── Dimensions — dim line offset from Plan_view.dxf, extension lines to plate edges ──
+    # H 1310 top:   dim line 128 above top edge, extension lines from top plate corners
+    dim_h(msp, cx-half_l, cx+half_l,
+          y_dimline=cy+half_l+128, y_obj=cy+half_l)
+    # V 1310 right: dim line 180 right of right edge, extension lines from right plate corners
+    dim_v(msp, x_dimline=cx+half_l+180, y0=cy-half_l, y1=cy+half_l,
+          x_obj=cx+half_l)
+    # V 820 left:   dim line 168 left of outer edge, extension lines from inner plate corners
+    dim_v(msp, x_dimline=cx-half_l-168, y0=cy-half_w, y1=cy+half_w,
+          x_obj=cx-half_w)
+    # H 820 bottom: dim line 143 below bottom edge, extension lines from inner plate corners
+    dim_h(msp, cx-half_w, cx+half_w,
+          y_dimline=cy-half_l-143, y_obj=cy-half_l)
+
+    # ── Diameter annotation — proper CAD diameter dimension ───────────
+    dim_diameter(msp, cx, cy, b["pot_od"]/2,
+                 text=f"\u00d8{int(b['pot_od'])}")
+
+    # ── Section cut labels (A–A) ─────────────────────────────────────
+    # ext_c = half_l + 200
+    # tc(msp, cx-ext_c-80, cy, "A", H_DATA*1.8, "D-STR-HTXT")
+    # tc(msp, cx+ext_c+80, cy, "A", H_DATA*1.8, "D-STR-HTXT")
+
+    # tc(msp, cx, cy+half_l+128+150, "PLAN VIEW", H_DATA, "D-STR-DIM")
+
+
+def _rect_lwpoly(msp, x0, y0, x1, y1, layer):
+    msp.add_lwpolyline(
+        [(x0,y0),(x1,y0),(x1,y1),(x0,y1)], close=True,
+        dxfattribs={"layer": layer})
+
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SECTION VIEW  –  parametric reproduction of Side_View.dxf
+# ─────────────────────────────────────────────────────────────────────────────
+#
+#  The view is SPLIT at the vertical centreline:
+#    RIGHT half: inside view (piston bore, pad zone, inner walls)
+#    LEFT half:  outside view (POT outer plate profile with chamfer)
+#
+#  EXCEL PARAMETERS USED:
+#    sp_w          L=11   BSP half = sp_w/2
+#    sp_l          M=12   TSP half = sp_l/2
+#    top_sp_t      N=13   TSP thickness
+#    bot_sp_t      O=14   BSP thickness
+#    pot_pl        P=15   POT plate half = pot_pl/2
+#    pot_od        Q=16   Piston bore half = pot_od/2  (= X_PIST)
+#    pot_h         R=17   POT body height (BSP_TOP → POT top)
+#    pad_t         S=18   Elastomeric pad thickness
+#    pot_base_t    T=19   POT base (floor) thickness
+#    pot_wall_t    U=20   POT wall thickness
+#    chamfer       V=21   POT outer plate chamfer distance
+#    piston_od     W=22   Piston OD half = piston_od/2
+#    piston_total_h Z=25  Piston total height → stainless_bot offset
+#    slid_l        AD=29  Sliding plate half = slid_l/2
+#    slid_t        AE=30  Stainless plate thickness
+#    anchor_rod_d  AH=33  Anchor rod diameter
+#    anchor_length AJ=35  Anchor rod embedment length
+#    anchor_dist   AK=36  TOP anchor spacing half
+#    anchor_dist_bot AL=37 BOT anchor spacing half
+#    bolt_dist     AO=40  TOP bolt pair c-c
+#    bolt_edge     AP=41  TOP bolt edge dist from slid_l/2
+#    bolt_dist_bot AQ=42  BOT bolt pair c-c
+#    bolt_edge_bot AR=43  BOT bolt edge dist from pot_pl/2
+#
+#  FIXED CONSTANTS (from DXF, not in Excel):
+#    UPPER_PLT_T = 30   Upper connection plate thickness
+#    NUT_R_LARGE = 47.62  Bolt head arc radius (D-BMK centreline height)
+#    SLID_EDGE_X  = slid_edge  distance for stainless strip (from AF=31)
+
+def draw_section_view(msp, b):
+    import math as _m
+
+    # ── Excel parameters ──────────────────────────────────────────────────
+    sp_w          = b["sp_w"]
+    sp_l          = b["sp_l"]
+    top_sp_t      = b["top_sp_t"]
+    bot_sp_t      = b["bot_sp_t"]
+    pot_pl        = b["pot_pl"]
+    pot_od        = b["pot_od"]
+    pot_h         = b["pot_h"]
+    pad_t         = b["pad_t"]
+    pot_base_t    = b["pot_base_t"]
+    pot_wall_t    = b["pot_wall_t"]
+    chamfer       = b["chamfer"]
+    piston_od     = b["piston_od"]
+    piston_tot_h  = b["piston_total_h"]
+    piston_rim_od = b["piston_rim_od"]    # X=23  rim outer diameter
+    piston_rim_h  = b["piston_rim_h"]     # Y=24  rim height
+    slid_l        = b["slid_l"]
+    slid_plt_t    = b["slid_plt_t"]     # AE=30  Sliding plate thickness (30mm)
+    slid_t        = b["slid_t"]         # AF=31  Stainless plate thickness (3mm)
+    slid_size     = b["slid_size"]      # AG=32  Stainless plate size (1270mm)
+    slid_edge     = b["slid_edge"]
+    anchor_rod_d  = b["anchor_rod_d"]
+    anchor_length = b["anchor_length"]
+    anchor_dist   = b["anchor_dist"]
+    anchor_dist_b = b["anchor_dist_bot"]
+    bolt_d        = b["bolt_d"]          # bolt nominal diameter (mm)
+    bolt_edge     = min(b["bolt_edge1_top"], b["bolt_edge2_top"])  # near edge TOP
+    bolt_edge2    = max(b["bolt_edge1_top"], b["bolt_edge2_top"])  # far edge TOP
+    bolt_edge_b   = min(b["bolt_edge1_bot"], b["bolt_edge2_bot"])  # near edge BOT
+    bolt_edge_b2  = max(b["bolt_edge1_bot"], b["bolt_edge2_bot"])  # far edge BOT
+    sr_size       = b["sr_size"]         # AU=46  Sealing ring size (diameter = piston_od)
+    sr_section_d  = b["sr_section_d"]    # AV=47  S.R. section diameter
+    sr_thick      = b["sr_thick"]        # AW=48  S.R. thickness (groove depth)
+    poly_t_a1     = b["poly_t_a1"]       # AB=27  Polyamide protrusion above piston
+    poly_t_a2     = b["poly_t_a2"]       # AC=28  Polyamide recess depth in piston
+
+    # ── Layer shortcuts ───────────────────────────────────────────────────
+    S = "D-STR"
+    B = "D-BMK"
+
+    # ── Section centre ────────────────────────────────────────────────────
+    cx = DRAW_CX
+    cy = SECTION_CY
+
+    def ay(v): return cy + v
+    def ax(v): return cx + v
+
+    # ── Y LEVELS (relative to cy = bearing centre at sliding interface) ───
+    # Bottom stack:
+    Y_PAD_TOP   =  2.5
+    Y_PAD_BOT   = Y_PAD_TOP - pad_t               # -42.5
+    Y_BSP_TOP   = Y_PAD_BOT - pot_base_t          # -78.5
+    Y_BSP_BOT   = Y_BSP_TOP - bot_sp_t            # -128.5
+    Y_POT_TOP   = Y_BSP_TOP + pot_h               # +26.5
+    Y_ROD_BOT   = Y_BSP_BOT - anchor_length       # -398.5
+
+    # Top stack:
+    # Stainless sits on polyamide which protrudes poly_t_a1 above piston top
+    Y_PISTON_TOP = Y_PAD_TOP + piston_tot_h          # +43.5  top of piston
+    Y_SS_BOT     = Y_PISTON_TOP + poly_t_a1          # +45.5  stainless bottom = poly top
+    Y_SS_TOP     = Y_SS_BOT  + slid_t                # +48.5  stainless top
+    Y_UPL_BOT    = Y_SS_TOP                          # +48.5  upper plate bottom
+    Y_TSP_BOT    = Y_UPL_BOT + slid_plt_t            # +78.5  TSP bottom
+    Y_TSP_TOP    = Y_TSP_BOT + top_sp_t              # +128.5 TSP top
+    Y_ROD_TOP    = Y_TSP_TOP + anchor_length          # +398.5
+
+    # ── X HALF-WIDTHS (relative to bearing centreline) ────────────────────
+    X_BSP    = sp_w     / 2    # 410   BSP half
+    X_TSP    = sp_l     / 2    # 655   TSP half
+    X_SLID   = slid_l   / 2    # 645   Sliding plate (upper connection plate) half
+    X_SS     = slid_size / 2   # 635   Stainless plate half  (uses slid_size AG=32)
+    X_POT    = pot_pl   / 2    # 400   POT outer plate half
+    X_POT_BORE = pot_od / 2    # 300   POT inner bore half (= pot_od/2)
+    X_PIST   = piston_od / 2   # 294.5 Piston outer face half (= piston_od/2)
+    X_ROD    = anchor_rod_d / 2 # 25   Anchor rod half-diameter
+
+    # POT inner bore visible on left outer view:
+    # The outside view shows: outer plate (X_POT), then the wall (X_POT to X_PIST),
+    # but in section the visible inner bore cap = X_POT - chamfer + slid_edge
+    X_POT_CAP = X_POT - chamfer + slid_edge   # 400-325+10 = 85
+
+    # Bolt X positions (from plan view logic):
+    X_BT_NEAR = X_SLID - bolt_edge                    # near TOP bolt
+    X_BT_FAR  = X_SLID - bolt_edge2                   # far TOP bolt
+    X_BB_NEAR = X_POT  - bolt_edge_b                  # near BOT bolt
+    X_BB_FAR  = X_POT  - bolt_edge_b2                 # far BOT bolt
+
+    # Anchor X positions:
+    X_ANC_T  = anchor_dist  / 2    # 475
+    X_ANC_B  = anchor_dist_b / 2   # 320
+
+    # ── BOTTOM SOLE PLATE (BSP) ───────────────────────────────────────────
+    # Full rectangle sp_w × bot_sp_t
+    msp.add_lwpolyline(
+        [(ax(-X_BSP), ay(Y_BSP_TOP)), (ax(+X_BSP), ay(Y_BSP_TOP)),
+         (ax(+X_BSP), ay(Y_BSP_BOT)), (ax(-X_BSP), ay(Y_BSP_BOT))],
+        close=True, dxfattribs={"layer": S})
+
+    # ── TOP SOLE PLATE (TSP) ─────────────────────────────────────────────
+    # Full rectangle sp_l × top_sp_t
+    msp.add_lwpolyline(
+        [(ax(-X_TSP), ay(Y_TSP_TOP)), (ax(+X_TSP), ay(Y_TSP_TOP)),
+         (ax(+X_TSP), ay(Y_TSP_BOT)), (ax(-X_TSP), ay(Y_TSP_BOT))],
+        close=True, dxfattribs={"layer": S})
+
+    # ── UPPER CONNECTION PLATE (slid_l wide) ─────────────────────────────
+    msp.add_lwpolyline(
+        [(ax(-X_SLID), ay(Y_TSP_BOT)), (ax(+X_SLID), ay(Y_TSP_BOT)),
+         (ax(+X_SLID), ay(Y_UPL_BOT)), (ax(-X_SLID), ay(Y_UPL_BOT))],
+        close=True, dxfattribs={"layer": S})
+
+    # ── STAINLESS STRIP (slid_size wide, slid_t thick) ───────────────────
+    msp.add_lwpolyline(
+        [(ax(-X_SS), ay(Y_SS_TOP)), (ax(+X_SS), ay(Y_SS_TOP)),
+         (ax(+X_SS), ay(Y_SS_BOT)), (ax(-X_SS), ay(Y_SS_BOT))],
+        close=True, dxfattribs={"layer": S})
+
+    # ── Y reference: top of POT base plate ───────────────────────────────
+    Y_POT_BASE_TOP = Y_BSP_TOP + pot_base_t   # = -78.5 + 36 = -42.5
+
+    # X_CHF_START for bolt centreline logic
+    X_CHF_START = X_POT - chamfer   # = 75
+
+    # ── RIGHT HALF: inside view ────────────────────────────────────────────
+    # ── INNER PAD ZONE lines (POT bore width × pad_t) ────────────────────
+    # Pad sits inside the POT bore → use X_POT_BORE
+    ln(msp, cx,              ay(Y_PAD_TOP), ax(+X_POT_BORE), ay(Y_PAD_TOP), S)
+    ln(msp, ax(+X_POT_BORE), ay(Y_PAD_TOP), ax(+X_POT_BORE), ay(Y_PAD_BOT), S)
+    ln(msp, ax(+X_POT_BORE), ay(Y_PAD_BOT), cx,              ay(Y_PAD_BOT), S)
+
+    # POT walls: outer at X_POT, inner bore at X_POT_BORE
+    ln(msp, ax(+X_POT),      ay(Y_BSP_TOP),      ax(+X_POT),      ay(Y_POT_TOP), S)
+    ln(msp, ax(+X_POT_BORE), ay(Y_POT_BASE_TOP),  ax(+X_POT_BORE), ay(Y_POT_TOP), S)
+    ln(msp, ax(+X_POT_BORE), ay(Y_POT_TOP),       ax(+X_POT),      ay(Y_POT_TOP), S)
+
+    # ── PISTON (RIGHT half) ───────────────────────────────────────────────
+    # Geometry from Piston.dxf (parametric):
+    #   R_rim  = piston_rim_od/2  (rim outer radius, e.g. 299.5)
+    #   R_body = piston_od/2      (body outer radius, e.g. 294.5)
+    #   r_c    = 0.5              (corner arc radius, fixed)
+    #   r_t    = 3.0              (rim-to-body transition arc radius, fixed)
+    #   piston_rim_h              (rim height from piston bottom, e.g. 15mm)
+    #   piston_tot_h              (total piston height, e.g. 41mm)
+    #
+    # All Y positions relative to cy (bearing centre), offset by Y_PAD_TOP (piston bottom)
+    import math as _m2
+    R_rim  = piston_rim_od / 2    # 299.5
+    R_body = piston_od / 2        # 294.5
+    r_c    = 0.5                  # corner radius (fixed)
+    r_t    = 3.0                  # transition radius (fixed)
+
+    # Derived Y levels (relative to bearing centre):
+    Y_PIST_BOT = Y_PAD_TOP        # = 2.5  bottom of piston
+    Y_PIST_TOP = Y_PIST_BOT + piston_tot_h         # = 43.5  top of body
+    Y_RIM_TOP  = Y_PIST_BOT + piston_rim_h         # = 17.5  top of rim zone
+    Y_TRANS    = Y_PIST_BOT + piston_rim_h + r_t   # = 20.5  end of transition arc
+
+    # Derived X positions:
+    x_rim_minus_rc = R_rim - r_c                   # = 299.0  bottom H line end
+    x_trans_cx     = R_body + r_t                  # = 297.5  transition arc centre x
+
+    # Junction angle for the large rim arc and bottom corner arc
+    ang_junc_deg = _m2.degrees(_m2.atan2(r_c - piston_rim_h/2, R_rim - r_c))
+    # ang_junc_deg ≈ -1.34°, so in DXF convention: start=360+ang, end=180-ang
+    ang_bot_start = 360 + ang_junc_deg             # ≈ 358.66° (bot corner end / rim arc start)
+    ang_top_end   = -ang_junc_deg                  # ≈ 1.34°   (rim arc end)
+
+    # Top rim corner arc centre (r_c=0.5):
+    # At angle ang_top_end on large arc, x = R_rim*cos(ang_top_end), y_rel = rim_arc_cy + R_rim*sin(ang_top_end)
+    rim_arc_cy  = piston_rim_h / 2                 # = 7.5 (centre of large arc, relative to piston bottom)
+    x_top_corner = R_rim * _m2.cos(_m2.radians(ang_top_end))   # ≈ 299.42
+    y_top_corner = rim_arc_cy + R_rim * _m2.sin(_m2.radians(ang_top_end)) # ≈ 14.50
+
+    # ── Draw the piston profile (RIGHT half) ──────────────────────────────
+    # 1. Bottom horizontal face: from cx to R_rim-r_c at Y_PIST_BOT
+    ln(msp, cx,                ay(Y_PIST_BOT),
+            ax(x_rim_minus_rc), ay(Y_PIST_BOT), S)
+
+    # 2. Bottom-right corner arc: r=r_c, centre at (R_rim-r_c, Y_PIST_BOT+r_c)
+    #    270° → ang_bot_start°  (quarter arc from bottom to rim face)
+    msp.add_arc(center=(ax(x_rim_minus_rc), ay(Y_PIST_BOT + r_c)),
+                radius=r_c,
+                start_angle=270, end_angle=ang_bot_start,
+                dxfattribs={"layer": S})
+
+    # 3. Large rim outer face arc: r=R_rim, centre at (cx, Y_PIST_BOT+rim_arc_cy)
+    #    ang_bot_start° → ang_top_end°  (near-vertical, slightly concave)
+    msp.add_arc(center=(cx, ay(Y_PIST_BOT + rim_arc_cy)),
+                radius=R_rim,
+                start_angle=ang_bot_start, end_angle=ang_top_end,
+                dxfattribs={"layer": S})
+
+    # 4. Top rim corner arc: r=r_c, centre at (x_top_corner, Y_PIST_BOT+y_top_corner)
+    #    ang_top_end° → 90°  (connects rim arc to short horizontal)
+    msp.add_arc(center=(ax(x_top_corner), ay(Y_PIST_BOT + y_top_corner)),
+                radius=r_c,
+                start_angle=ang_top_end, end_angle=90,
+                dxfattribs={"layer": S})
+
+    # 5. Short horizontal at rim top: from top corner to transition arc
+    #    x from x_top_corner to x_trans_cx, y = Y_RIM_TOP
+    ln(msp, ax(x_top_corner), ay(Y_RIM_TOP),
+            ax(x_trans_cx),    ay(Y_RIM_TOP), S)
+
+    # 6. Transition arc: r=r_t, centre at (x_trans_cx, Y_PIST_BOT+rim_h+r_t)
+    #    180° → 270°  (from body face to rim top H line)
+    msp.add_arc(center=(ax(x_trans_cx), ay(Y_TRANS)),
+                radius=r_t,
+                start_angle=180, end_angle=270,
+                dxfattribs={"layer": S})
+
+    # 7. Piston body outer face: vertical from Y_TRANS to Y_PIST_TOP
+    ln(msp, ax(R_body), ay(Y_TRANS), ax(R_body), ay(Y_PIST_TOP), S)
+
+    # 8. Piston top horizontal cap: from R_body inward to poly recess
+    poly_od   = b["poly_od"]
+    X_POLY    = poly_od / 2
+    Y_POLY_BOT = Y_PIST_TOP - poly_t_a2
+    Y_POLY_TOP = Y_PIST_TOP + poly_t_a1
+    ln(msp, ax(R_body), ay(Y_PIST_TOP), ax(X_POLY), ay(Y_PIST_TOP), S)
+
+    # 9. Poly recess right wall
+    ln(msp, ax(X_POLY), ay(Y_PIST_TOP), ax(X_POLY), ay(Y_POLY_BOT), S)
+    # 10. Poly recess bottom
+    ln(msp, ax(X_POLY), ay(Y_POLY_BOT), cx,          ay(Y_POLY_BOT), S)
+    # 11. Polyamide top protrusion
+    ln(msp, cx,          ay(Y_POLY_TOP), ax(X_POLY), ay(Y_POLY_TOP), S)
+    # 12. Poly outer vertical
+    ln(msp, ax(X_POLY), ay(Y_POLY_BOT), ax(X_POLY), ay(Y_POLY_TOP), S)
+
+    # ── SEALING RING ──────────────────────────────────────────────────────
+    # Cross-section: deformed ellipse (+1mm horizontal, -1mm vertical)
+    # RIGHT side: full ellipse + full inner ellipse at x = +X_SR
+    # LEFT side:  left half-arc (π/2 → 3π/2) at x = -X_SR
+    # Ring sits between POT_TOP (bottom) and Y_SS_BOT (top) on both sides
+    sr_a_h  = sr_section_d / 2 + 1   # horizontal semi-axis = 11.5
+    sr_a_v  = sr_section_d / 2 - 1   # vertical semi-axis   = 9.5
+    sr_a_hi = sr_a_h - 3              # inner horizontal semi-axis = 8.5
+    sr_a_vi = sr_a_v - 3              # inner vertical semi-axis   = 6.5
+    X_SR    = sr_size / 2 + sr_a_h   # ring cross-section centre x = 306
+    # Ring centre y: bottom touches Y_POT_TOP, top touches Y_SS_BOT
+    # Y_POT_TOP + sr_a_v = 26.5 + 9.5 = 36.0 = Y_SS_BOT - sr_a_v = 45.5 - 9.5 ✓
+    Y_SR    = Y_POT_TOP + sr_a_v      # = 36.0
+
+    # RIGHT side: outer full ellipse
+    msp.add_ellipse(
+        center=(ax(+X_SR), ay(Y_SR)),
+        major_axis=(sr_a_h, 0, 0),
+        ratio=sr_a_v / sr_a_h,
+        start_param=0, end_param=_m.tau,
+        dxfattribs={"layer": S})
+    # RIGHT side: inner full ellipse
+    msp.add_ellipse(
+        center=(ax(+X_SR), ay(Y_SR)),
+        major_axis=(sr_a_hi, 0, 0),
+        ratio=sr_a_vi / sr_a_hi,
+        start_param=0, end_param=_m.tau,
+        dxfattribs={"layer": S})
+    # LEFT side: outer left half-arc only
+    msp.add_ellipse(
+        center=(ax(-X_SR), ay(Y_SR)),
+        major_axis=(sr_a_h, 0, 0),
+        ratio=sr_a_v / sr_a_h,
+        start_param=_m.pi / 2, end_param=3 * _m.pi / 2,
+        dxfattribs={"layer": S})
+
+
+    # ── LEFT HALF: outside view — POT base plate with chamfer ─────────────
+    # chamfer = horizontal distance from outer edge to chamfer line on top face
+    # Diagonal: from (-(X_POT-chamfer), Y_POT_BASE_TOP) to (-X_POT, Y_BSP_TOP)
+    ln(msp, ax(-X_POT),       ay(Y_POT_TOP),      ax(0),          ay(Y_POT_TOP),       S)
+    ln(msp, ax(-X_POT), ay(Y_BSP_TOP), ax(-X_POT), ay(Y_POT_TOP), S)
+    ln(msp, ax(-X_POT),       ay(Y_BSP_TOP),      ax(0),          ay(Y_BSP_TOP),       S)
+    ln(msp, ax(-X_CHF_START),   ay(Y_POT_BASE_TOP),  ax(-X_CHF_START), ay(Y_POT_TOP), S)
+    ln(msp, ax(-X_CHF_START), ay(Y_POT_BASE_TOP),  ax(-X_POT),     ay(Y_POT_BASE_TOP),       S)
+
+    # ── BOT BOLT centrelines — through pot_base_t zone ────────────────────
+    for xv in (-X_BB_NEAR, -X_BB_FAR):
+        yc   = ay((Y_BSP_TOP + Y_POT_BASE_TOP) / 2)
+        half = (Y_POT_BASE_TOP - Y_BSP_TOP) / 2 + 10
+        cline(msp, ax(xv), yc, 0, half)
+
+    # ── BOT CONNECTION BOLTS — side view (flip=True: head goes UP from Y_POT_BASE_TOP)
+    for xv in (-X_BB_NEAR, -X_BB_FAR):
+        draw_bolt_side_view(msp, ax(xv), ay(Y_POT_BASE_TOP),
+                            bolt_d_mm=bolt_d, flip=True, layer=S)
+
+    # ── ANCHOR RODS — BOT (rectangles, from BSP bottom to rod end) ───────
+    for sx in (-1, +1):
+        xc = ax(sx * X_ANC_B)
+        msp.add_lwpolyline(
+            [(xc - X_ROD, ay(Y_BSP_BOT)), (xc + X_ROD, ay(Y_BSP_BOT)),
+             (xc + X_ROD, ay(Y_ROD_BOT)), (xc - X_ROD, ay(Y_ROD_BOT))],
+            close=True, dxfattribs={"layer": S})
+
+    # ── ANCHOR RODS — TOP (rectangles, from TSP top to rod end) ──────────
+    for sx in (-1, +1):
+        xc = ax(sx * X_ANC_T)
+        msp.add_lwpolyline(
+            [(xc - X_ROD, ay(Y_TSP_TOP)), (xc + X_ROD, ay(Y_TSP_TOP)),
+             (xc + X_ROD, ay(Y_ROD_TOP)), (xc - X_ROD, ay(Y_ROD_TOP))],
+            close=True, dxfattribs={"layer": S})
+
+    # ── D-BMK CENTRE LINES ────────────────────────────────────────────────
+    # Main vertical bearing centreline
+    cline(msp, cx, cy, 0, Y_ROD_TOP + 50)
+
+    # BOT anchor rod centrelines (±X_ANC_B)
+    for sx in (-1, +1):
+        yc   = ay((Y_ROD_BOT + Y_BSP_BOT) / 2)
+        half = (Y_BSP_BOT - Y_ROD_BOT) / 2 + 20
+        cline(msp, ax(sx * X_ANC_B), yc, 0, half)
+
+    # TOP anchor rod centrelines (±X_ANC_T)
+    for sx in (-1, +1):
+        yc   = ay((Y_ROD_TOP + Y_TSP_TOP) / 2)
+        half = (Y_ROD_TOP - Y_TSP_TOP) / 2 + 20
+        cline(msp, ax(sx * X_ANC_T), yc, 0, half)
+
+    # ── TOP CONNECTION BOLTS — side view (flip=False: head hangs DOWN from Y_SS_TOP) ─
+    for xv in (-X_BT_FAR, -X_BT_NEAR, +X_BT_NEAR, +X_BT_FAR):
+        draw_bolt_side_view(msp, ax(xv), ay(Y_SS_TOP),
+                            bolt_d_mm=bolt_d, flip=False, layer=S)
+
+    # ═══════════════════════════════════════════════════════════════════════
+    #  SECTION VIEW DIMENSIONS
+    # ═══════════════════════════════════════════════════════════════════════
+    D = "D-STR-DIM"
+
+    # dim line spacing
+    DH = 100   # vertical step between stacked horizontal dim lines
+    DV = 160   # horizontal step between stacked vertical dim lines
+
+    # ── HORIZONTAL DIMS (above section) ───────────────────────────────────
+    # Base y: just above Y_ROD_TOP
+    y_h_base = ay(Y_ROD_TOP + 80)
+
+    # 1. anchor_dist TOP (950) — lowest of the three, closest to bearing
+    dim_h(msp, ax(-X_ANC_T), ax(+X_ANC_T),
+          y_h_base,
+          y_obj=ay(Y_ROD_TOP),
+          text=f"{int(anchor_dist)}", lyr=D)
+
+    # 2. sp_l (1310) — middle
+    dim_h(msp, ax(-X_TSP), ax(+X_TSP),
+          y_h_base + DH,
+          y_obj=ay(Y_TSP_TOP),
+          text=f"{int(sp_l)}", lyr=D)
+
+    # 3. Maximum Displacement — horizontal dim from -X_SS to -X_SS+max_disp
+    #    (starts at left edge of stainless, extends right by max_disp)
+    max_disp  = b["max_disp"]
+    x_md_start = ax(-X_SS)
+    x_md_end   = ax(-X_SS + max_disp)
+    y_md = y_h_base + DH * 2
+    dim_h(msp, x_md_start, x_md_end,
+          y_md,
+          y_obj=ay(Y_SS_TOP),
+          text=f"{int(max_disp)}", lyr=D)
+    # Label "Maximum Displacement" above the dim line
+    tc(msp, (x_md_start + x_md_end) / 2, y_md + H_DATA * 2,
+       "Maximum Displacement", H_DATA - 4, D)
+
+    # ── HORIZONTAL DIMS (below section) ───────────────────────────────────
+    y_b_base = ay(Y_ROD_BOT - 80)
+
+    # anchor_dist_bot (640)
+    dim_h(msp, ax(-X_ANC_B), ax(+X_ANC_B),
+          y_b_base,
+          y_obj=ay(Y_ROD_BOT),
+          text=f"{int(anchor_dist_b)}", lyr=D)
+
+    # sp_w (820)
+    dim_h(msp, ax(-X_BSP), ax(+X_BSP),
+          y_b_base - DH,
+          y_obj=ay(Y_BSP_BOT),
+          text=f"{int(sp_w)}", lyr=D)
+
+    # ── VERTICAL DIMS (left of section) ───────────────────────────────────
+    # Col A (innermost): plate thicknesses
+    x_vA = ax(-(X_TSP + 100))
+    # top_sp_t (50): Y_TSP_BOT to Y_TSP_TOP
+    dim_v(msp, x_vA, ay(Y_TSP_BOT), ay(Y_TSP_TOP),
+          x_obj=ax(-X_TSP),
+          text=f"{int(top_sp_t)}", lyr=D)
+    # bot_sp_t (50): Y_BSP_BOT to Y_BSP_TOP
+    dim_v(msp, x_vA, ay(Y_BSP_BOT), ay(Y_BSP_TOP),
+          x_obj=ax(-X_BSP),
+          text=f"{int(bot_sp_t)}", lyr=D)
+
+    # Col B (middle): middle zone Y_BSP_TOP to Y_TSP_BOT = 157mm
+    #x_vB = ax(-(X_TSP + 100 + DV))
+    middle_h = Y_TSP_BOT - Y_BSP_TOP
+    dim_v(msp, x_vA, ay(Y_BSP_TOP), ay(Y_TSP_BOT),
+          x_obj0=ax(-X_BSP),
+          x_obj1=ax(-X_TSP),
+          text=f"{int(round(middle_h))}", lyr=D)
+
+    # Col C (outermost): total bearing height Y_BSP_BOT to Y_TSP_TOP = 257mm
+    x_vC = ax(-(X_TSP + 100 + DV * 2))
+    total_h = Y_TSP_TOP - Y_BSP_BOT
+    dim_v(msp, x_vC, ay(Y_BSP_BOT), ay(Y_TSP_TOP),
+          x_obj=ax(-X_TSP),
+          text=f"{int(round(total_h))}", lyr=D)
+
+    # Anchor lengths — same column as Col C
+    # TOP anchor: from Y_TSP_TOP (top of backing plate) to Y_ROD_TOP (anchor tip)
+    # x_obj0 (at Y_TSP_TOP) = top of TSP = ax(-X_TSP)
+    # x_obj1 (at Y_ROD_TOP) = anchor centreline = ax(-X_ANC_T)
+    dim_v(msp, x_vC, ay(Y_TSP_TOP), ay(Y_ROD_TOP),
+          x_obj0=ax(-X_TSP),
+          x_obj1=ax(-X_ANC_T-anchor_rod_d/2),
+          text=f"{int(anchor_length)}", lyr=D)
+    # BOT anchor: from Y_ROD_BOT (anchor tip) to Y_BSP_BOT (bottom of backing plate)
+    # x_obj0 (at Y_ROD_BOT) = anchor centreline = ax(-X_ANC_B)
+    # x_obj1 (at Y_BSP_BOT) = bottom of BSP = ax(-X_BSP)
+    dim_v(msp, x_vC, ay(Y_ROD_BOT), ay(Y_BSP_BOT),
+          x_obj0=ax(-X_ANC_B-anchor_rod_d/2),
+          x_obj1=ax(-X_BSP),
+          text=f"{int(anchor_length)}", lyr=D)
+
+    # ── DOT CIRCLES at leader tips ────────────────────────────────────────
+    DOT_R = 2.5   # small dot radius (visible but compact)
+
+    # ── LEADER ANNOTATIONS ────────────────────────────────────────────────
+    def leader_left(tip_x, tip_y, label, anchorsize):
+        """Leader going left: line from tip to text, text right-justified."""
+        # ldr_x = tip_x - 160
+        # ln(msp, tip_x, tip_y, ldr_x, tip_y, D)
+        # tr(msp, ldr_x - 10, tip_y, label, H_DATA - 2, D)
+        
+        ldr_x = tip_x-320
+        ldr_y = tip_y+0.2*anchorsize
+        ln(msp, tip_x, ldr_y+150, ldr_x+110,ldr_y-20, D)
+        ln(msp, ldr_x+110, ldr_y-20, ldr_x-10, ldr_y-20, D)
+        tl(msp, ldr_x - 10, ldr_y, label, H_DATA - 2, D)
+
+        solid_dot(msp, tip_x, ldr_y+150, DOT_R, D)
+
+    def leader_right(tip_x, tip_y, label, anchorsize):
+        """Leader going right: line from tip to text."""
+        ldr_x = tip_x+210
+        ldr_y = tip_y-0.2*anchorsize
+        ln(msp, tip_x, ldr_y-150, ldr_x+10, ldr_y-20, D)
+        ln(msp, ldr_x+130, ldr_y-20, ldr_x+10, ldr_y-20, D)
+        tl(msp, ldr_x + 10, ldr_y, label, H_DATA - 2, D)
+        
+        solid_dot(msp, tip_x, ldr_y-150, DOT_R, D)
+
+    def leader_bolt(tip_x_bot, y_bot_bolt, tip_x_top, y_top_bolt, label):
+        """
+        Bolt leader on the LEFT side, branching to both a bottom bolt
+        and a top bolt from a common junction below the bearing.
+
+        Text label is placed at the bottom-left.
+        y_label = Y_BSP_BOT - 0.15 * anchor_length  (below BSP bottom)
+
+        Layout:
+          - Text at (x_label, y_label)
+          - Horizontal line from text to x_junction
+          - From x_junction: diagonal up-right to BOT bolt tip
+          - From x_junction: diagonal up-right to TOP bolt tip
+          x_junction is midway between text and the bolt x positions.
+        """
+        y_label    = ay(Y_BSP_BOT - 0.25 * anchor_length)
+        x_label    = ax(-(X_TSP))-150   # left of Col C dim
+        x_junction = x_label + len(label)*H_DATA*0.7 + 10               # just left of inner bolt x
+
+        # Horizontal baseline from label to junction
+        ln(msp, x_label + len(label)*H_DATA*0.7 + 10,
+                y_label -20,
+                x_label, y_label -20, D)
+
+        # Diagonal arm up to BOT bolt (left inner bolt at Y_POT_BASE_TOP)
+        ln(msp, x_junction, y_label -20,
+                ax(-X_BB_NEAR), ay(y_bot_bolt)+pot_base_t, D)
+        solid_dot(msp, ax(-X_BB_NEAR), ay(y_bot_bolt)+pot_base_t, DOT_R, D)
+
+
+        # Diagonal arm up to TOP bolt (left inner bolt at Y_UPL_BOT midzone)
+        ln(msp, x_junction, y_label -20,
+                ax(-X_BT_FAR), ay(y_top_bolt)-slid_plt_t, D)
+        solid_dot(msp, ax(-X_BT_FAR), ay(y_top_bolt)-slid_plt_t, DOT_R, D)
+
+        # Text label
+        tl(msp, x_label, y_label, label, H_DATA - 2, D)
+
+    anc_label  = f"{int(b['anchor_qty'])}-%%C{int(anchor_rod_d)}"
+    bolt_label = f"{int(b['bolt_qty'])}-M{int(bolt_d)}"
+
+    # TOP anchor rod leader — tip at TOP of anchor centreline (Y_ROD_TOP)
+    leader_right(ax(-X_ANC_T), ay(Y_ROD_TOP), anc_label, anchor_length)
+
+    # BOT anchor rod leader — tip at BOTTOM of anchor centreline (Y_ROD_BOT)
+    leader_left(ax(-X_ANC_B), ay(Y_ROD_BOT), anc_label, anchor_length)
+
+    # Connection bolts leader — left side, bottom, branching to bot bolt and top bolt
+    y_bot_bolt_tip = (Y_BSP_TOP + Y_POT_BASE_TOP) / 2
+    y_top_bolt_tip = (Y_UPL_BOT + Y_TSP_BOT) / 2
+    leader_bolt(ax(-X_BB_NEAR), y_bot_bolt_tip,
+                ax(-X_BB_NEAR), y_top_bolt_tip,
+                bolt_label)
+
+    # ═══════════════════════════════════════════════════════════════════════
+    #  NUMBERED PART LEGEND  (right side, equal vertical spacing)
+    # ═══════════════════════════════════════════════════════════════════════
+
+    poly_od      = b["poly_od"]
+    X_POLY       = poly_od / 2
+    Y_PISTON_TOP = Y_PAD_TOP + piston_tot_h
+    Y_POLY_TOP   = Y_PISTON_TOP + poly_t_a1
+    Y_POLY_BOT   = Y_PISTON_TOP - poly_t_a2
+
+    # Default tip x: X_POT_BORE - 100 (right side of the bore face minus margin)
+    X_TIP = X_POT_BORE - 100   # = 300 - 100 = 200
+
+    # Order: 9, 11, 8, 7, 5, 6, 4, 9, 3, 2, 1, 10, 8
+    # Columns: (part_no, tip_x_offset, tip_y_relative)
+    # tip_y = midpoint of each part's vertical extent
+    # tip_x = X_TIP for all parts; specific x for bolts and anchors
+    legend_items = [
+        # 9  = Anchor Rod (top) — mid of top anchor length
+        ( 9,  - X_BB_FAR,   y_bot_bolt_tip+pot_base_t),
+        # 11 = Top Sole Plate — vertical mid
+        (11,  X_TIP+30,     (Y_TSP_BOT + Y_TSP_TOP) / 2),
+        # 8  = Hex Head Bolt (top) — mid of sliding plate zone
+        ( 8,  X_ANC_T,  (3*(Y_ROD_TOP) + 2*(Y_UPL_BOT)) / 5),
+        # 7  = Upper Connection Plate — vertical mid
+        ( 7,  X_TIP,     (Y_UPL_BOT + Y_TSP_BOT) / 2),
+        # 5  = Sliding Plate (Polyamide) — mid of poly zone
+        ( 5,  X_TIP-30,     (Y_POLY_BOT + Y_POLY_TOP) / 2),
+        # 6  = Stainless Plate — vertical mid
+        ( 6,  X_TIP+30,     (Y_SS_BOT + Y_SS_TOP) / 2),
+        # 4  = Sealing Ring — vertical mid of ring
+        ( 4,  X_SR,     Y_SR),
+        # 9  = Anchor Rod (bottom) — mid of bottom anchor length
+        ( 9,  X_BT_NEAR,    y_top_bolt_tip-slid_plt_t), 
+        # 3  = Piston — vertical mid
+        ( 3,  X_TIP-30,     (Y_PAD_TOP + Y_PISTON_TOP) / 2),
+        # 2  = Elastomeric Pad — vertical mid
+        ( 2,  X_TIP+30,     (Y_PAD_BOT + Y_PAD_TOP) / 2),
+        # 1  = POT — mid of POT wall height
+        ( 1,  X_TIP-30,     (Y_BSP_TOP + Y_PAD_BOT) / 2),
+        # 10 = Bottom Sole Plate — vertical mid
+        (10,  X_TIP+30,     (Y_BSP_BOT + Y_BSP_TOP) / 2),
+        # 8  = Hex Head Bolt (bottom) — mid of pot base zone
+        ( 8,  X_ANC_B, (Y_BSP_BOT + Y_ROD_BOT) / 2),
+    ]
+
+    # Legend column position
+    x_legend_line = ax(X_TSP + 340)
+    x_legend_no   = ax(X_TSP + 420)
+
+    # Vertical range: equally spaced between rod tips
+    n_items   = len(legend_items)
+    y_top_leg = ay(Y_ROD_TOP + 30 + 100)
+    y_bot_leg = ay(Y_ROD_BOT - 30 + 100)
+    y_step    = (y_top_leg - y_bot_leg) / (n_items - 1)
+
+    CIRC_R     = H_DATA * 1.1
+    txt_h      = H_DATA - 4
+    # Shift text up by 25% of circle diameter (= 50% of radius) to visually centre
+    txt_cy_off = CIRC_R * 0.5
+    x_elbow_base = ax(X_TSP + 20)
+
+    for i, (part_no, tip_xoff, tip_y_rel) in enumerate(legend_items):
+        tip_x   = ax(tip_xoff)
+        tip_y   = ay(tip_y_rel)
+        leg_y   = y_top_leg - i * y_step
+        elbow_x = x_elbow_base + i * 5
+
+        solid_dot(msp, tip_x, tip_y, DOT_R, D)
+        ln(msp, tip_x,   tip_y,  elbow_x,       leg_y, D)
+        ln(msp, elbow_x, leg_y,  x_legend_line,  leg_y, D)
+
+        msp.add_circle((x_legend_no, leg_y), radius=CIRC_R,
+                       dxfattribs={"layer": D})
+        # Text: raised by txt_cy_off to visually centre inside circle
+        tc(msp, x_legend_no, leg_y - txt_cy_off + CIRC_R * 0.5,
+           str(part_no), txt_h, D)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  EXCEL ROW → BEARING DICT
+# ─────────────────────────────────────────────────────────────────────────────
+
+def row_to_bearing(row):
+    """
+    Column mapping (0-indexed):
+      A=0..E=4  Identification
+      F=5..I=8  Design loads
+      J=9 Design disp   K=10 Max disp
+      L=11 Top Width B  M=12 Bot Length L  N=13 Top thick  O=14 Bot thick
+      P=15 Pot Pl       Q=16 Pot Ø         R=17 Pot height  S=18 Pad thick
+      T=19 Pot low t    U=20 Pot wall t    V=21 Chamfer
+      W=22 Piston Ø     X=23 Piston rim Ø  Y=24 Piston rim h  Z=25 Piston total h
+      AA=26 Poly Ø      AB=27 Poly t a1    AC=28 Poly t a2
+      AD=29 Slid plt size   AE=30 Slid plt thick
+      AF=31 Stainless thick  AG=32 Stainless size (NEW)
+      AH=33 Edge dist   AI=34 Recess
+      AJ=35 Anchor Ø    AK=36 Anchor qty   AL=37 Anchor len
+      AM=38 Anchor dist TOP   AN=39 Anchor dist BOT
+      AO=40 Bolt Ø      AP=41 Bolt qty
+      AQ=42 Bolt dist TOP    AR=43 Edge dist TOP
+      AS=44 Bolt dist BOT    AT=45 Edge dist BOT
+      AU=46 S.R. size   AV=47 S.R. section Ø   AW=48 S.R. thick
+      AX=49 POT .. BH=59 Top Sole Plate
+    """
+    def g(i):
+        return row[i].value if row[i].value is not None else 0
+    def gs(i, default=""):
+        v = row[i].value
+        return str(v) if v is not None else default
+    def gf(i, default=0.0):
+        v = row[i].value if i < len(row) else None
+        if v is None: return float(default)
+        try: return float(v)
+        except (ValueError, TypeError): return float(default)
+
+    return {
+        "drawing_no":       gs(0,  ""),
+        "project":          gs(1,  ""),
+        "tag":              gs(2,  ""),
+        "rev":              gs(3,  "0"),
+        "type":             gs(4,  "E"),
+        "p_ser":            float(g(5)  or 0),
+        "p_max":            float(g(6)  or 0),
+        "mu":               float(g(7)  or 0.05),
+        "theta":            float(g(8)  or 0.02),
+        "design_disp":      float(g(9)  or 300),
+        "max_disp":         float(g(10) or 310),
+        "sp_w":             float(g(11) or 820),
+        "sp_l":             float(g(12) or 1310),
+        "top_sp_t":         float(g(13) or 50),
+        "bot_sp_t":         float(g(14) or 50),
+        "pot_pl":           float(g(15) or 800),    # P=15
+        "pot_od":           float(g(16) or 600),    # Q=16
+        "pot_h":            float(g(17) or 105),    # R=17
+        "pad_t":            float(g(18) or 45),     # S=18
+        "pot_base_t":       float(g(19) or 36),     # T=19
+        "pot_wall_t":       float(g(20) or 40),     # U=20
+        "chamfer":          float(g(21) or 325),    # V=21
+        "piston_od":        float(g(22) or 589),    # W=22
+        "piston_rim_od":    float(g(23) or 599),    # X=23
+        "piston_rim_h":     float(g(24) or 15),     # Y=24
+        "piston_total_h":   float(g(25) or 41),     # Z=25
+        "poly_od":          float(g(26) or 550),    # AA=26
+        "poly_t_a1":        float(g(27) or 2),      # AB=27
+        "poly_t_a2":        float(g(28) or 3),      # AC=28
+        "slid_l":           float(g(29) or 1290),   # AD=29  Sliding plate size
+        "slid_w":           float(g(29) or 1290),
+        "slid_plt_t":       float(g(30) or 30),     # AE=30  Sliding plate thickness
+        "slid_t":           float(g(31) or 3),      # AF=31  Stainless thickness
+        "slid_size":        float(g(32) or 1270),   # AG=32  Stainless plate size (NEW)
+        "slid_edge":        float(g(33) or 10),     # AH=33
+        "slid_recess":      float(g(34) or 325),    # AI=34
+        "anchor_rod_d":     float(g(35) or 50),     # AJ=35
+        "anchor_qty":       float(g(36) or 4),      # AK=36
+        "anchor_length":    float(g(37) or 270),    # AL=37
+        "anchor_dist":      float(g(38) or 950),    # AM=38  TOP
+        "anchor_dist_bot":  float(g(39) or 640),    # AN=39  BOT
+        "bolt_d":           float(g(40) or 36),     # AO=40
+        "bolt_qty":         float(g(41) or 16),     # AP=41
+        "bolt_edge1_top":   float(g(42) or 55),     # AQ=42  1st Edge TOP
+        "bolt_edge2_top":   float(g(43) or 170),    # AR=43  2nd Edge TOP
+        "bolt_edge1_bot":   float(g(44) or 65),     # AS=44  1st Edge BOT
+        "bolt_edge2_bot":   float(g(45) or 160),    # AT=45  2nd Edge BOT
+        "sr_size":          float(g(46) or 589),    # AU=46  S.R. size
+        "sr_section_d":     float(g(47) or 21),     # AV=47  S.R. section Ø
+        "sr_thick":         float(g(48) or 15),     # AW=48  S.R. thickness
+        # ── Brass Ring — AX=49, AY=50 ─────────────────────────────
+        "br_qty":           int(g(49) or 0),         # AX=49  Brass Ring quantity
+        "br_thick":         float(g(50) or 0),       # AY=50  Brass Ring thickness
+        # ── Weights (kg) — AZ=51 to BJ=61 ────────────────────────
+        "w_pot":            gf(51, 0),
+        "w_pad":            gf(52, 0),
+        "w_piston":         gf(53, 0),
+        "w_seal":           gf(54, 0),
+        "w_slid_plate":     gf(55, 0),
+        "w_stainless":      gf(56, 0),
+        "w_upper_plate":    gf(57, 0),
+        "w_anchor_rod":     gf(58, 0),
+        "w_hh_bolt":        gf(59, 0),
+        "w_bot_sp":         gf(60, 0),
+        "w_top_sp":         gf(61, 0),
+        "material":         "SM490A",
+        "prepared_by":      "KAWAKIN CORE-TECH",
+        "sign_date":        datetime.date.today().strftime("%Y/%m/%d"),
+        "sub_location":     "",
+        "anchor_sp_x":      float(g(38) or 950),
+        "anchor_sp_y":      float(g(38) or 950),
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  GENERATE ONE DXF
+# ─────────────────────────────────────────────────────────────────────────────
+
+def generate_dxf(b, output_path):
+    doc = ezdxf.new("AC1024")
+    doc.header["$INSUNITS"]    = 4
+    doc.header["$MEASUREMENT"] = 1
+    doc.header["$LTSCALE"]     = 2
+    setup_doc(doc)
+    msp = doc.modelspace()
+
+    draw_borders(msp)
+    draw_title_block(msp, b)
+    draw_design_conditions(msp, b)
+    draw_material_table(msp, b)
+    draw_notes(msp, b)
+    draw_plan_view(msp, b)
+    draw_section_view(msp, b)
+
+    doc.saveas(output_path)
+    return output_path
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  ENTRY POINT
+# ─────────────────────────────────────────────────────────────────────────────
+
+def main(excel_path, out_dir="."):
+    os.makedirs(out_dir, exist_ok=True)
+    wb = openpyxl.load_workbook(excel_path, data_only=True)
+    ws = wb["Bearings"]
+    generated = []
+    for row in ws.iter_rows(min_row=5, max_row=200):
+        if row[0].value is None and row[1].value is None:
+            continue
+        b = row_to_bearing(row)
+        safe = (f"{b['drawing_no']}_{b['tag']}_Rev{b['rev']}"
+                .replace(" ", "_").replace("/", "-"))
+        out = os.path.join(out_dir, f"{safe}.dxf")
+        generate_dxf(b, out)
+        print(f"  \u2713  {out}")
+        generated.append(out)
+    print(f"\nDone \u2014 {len(generated)} DXF file(s) written to '{out_dir}'")
+    return generated
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        print(__doc__); sys.exit(1)
+    main(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "dxf_output")
